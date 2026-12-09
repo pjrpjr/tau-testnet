@@ -782,3 +782,131 @@ def compute_retractable_book_root(
     out.extend(encode_uint64(int(resolved_count)))
     out.extend(encode_hash32(resolved_acc))
     return blake3(bytes(out)).digest()
+
+
+# --- Programmable payments (Bounty 01) ---------------------------------------
+
+DOMAIN_PAYMENT_RULE_V1 = b"tau.payment.rule.v1"
+DOMAIN_PAYMENT_HOLDING_V1 = b"tau.payment.holding.v1"
+DOMAIN_PAYMENT_RESOLVED_V1 = b"tau.payment.resolved.v1"
+DOMAIN_PAYMENT_BOOK_V1 = b"tau.payment.book.v1"
+
+
+def compute_payment_rule_hash(
+    owner_pubkey: Any,
+    rule_text: str,
+    payees: list,
+    sub_rules: list,
+) -> bytes:
+    """Content-addressed 32-byte BLAKE3 hash of an immutable payment rule."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_RULE_V1.decode()))
+    out.extend(encode_pubkey48(owner_pubkey))
+    out.extend(encode_string(rule_text))
+    out.extend(encode_uint32(len(payees)))
+    for pk in payees:
+        out.extend(encode_pubkey48(pk))
+    out.extend(encode_uint32(len(sub_rules)))
+    for sr in sub_rules:
+        out.extend(encode_hash32(sr))
+    return blake3(bytes(out)).digest()
+
+
+def compute_payment_holding_id(
+    origin_sender: Any,
+    rule_owner: Any,
+    pinned_rule_hash: Any,
+    nonce_tag: str,
+    leg_index: int,
+    block_height: int,
+    created_at_ts: int,
+) -> bytes:
+    """Deterministic 32-byte BLAKE3 holding_id derived purely from consensus inputs."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_HOLDING_V1.decode()))
+    out.extend(encode_pubkey48(origin_sender))
+    out.extend(encode_pubkey48(rule_owner))
+    out.extend(encode_hash32(pinned_rule_hash))
+    out.extend(encode_string(nonce_tag))
+    out.extend(bytes([int(leg_index) & 0xFF]))
+    out.extend(encode_uint64(int(block_height)))
+    out.extend(encode_uint64(int(created_at_ts)))
+    return blake3(bytes(out)).digest()
+
+
+def compute_payment_resolved_acc(acc: Any, holding_id: Any, outcome: int) -> bytes:
+    """Fold one closed holding into the constant-size resolved commitment."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_RESOLVED_V1.decode()))
+    out.extend(encode_hash32(acc))
+    out.extend(encode_hash32(holding_id))
+    out.extend(bytes([int(outcome) & 0xFF]))
+    return blake3(bytes(out)).digest()
+
+
+def compute_payment_book_root(
+    rule_entries: list,
+    slot_entries: list,
+    holding_entries: list,
+    resolved_count: int,
+    resolved_acc: Any,
+) -> bytes:
+    """BLAKE3 commitment over all payment rules, active slots, open holdings, and resolved acc."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_BOOK_V1.decode()))
+
+    enc_rules = []
+    for rhash, owner, text, payees, sub_rules in (rule_entries or []):
+        buf = bytearray()
+        buf.extend(encode_hash32(rhash))
+        buf.extend(encode_pubkey48(owner))
+        buf.extend(encode_string(text))
+        buf.extend(encode_uint32(len(payees)))
+        for pk in payees:
+            buf.extend(encode_pubkey48(pk))
+        buf.extend(encode_uint32(len(sub_rules)))
+        for sr in sub_rules:
+            buf.extend(encode_hash32(sr))
+        enc_rules.append(bytes(buf))
+    enc_rules.sort()
+    out.extend(encode_uint32(len(enc_rules)))
+    for blob in enc_rules:
+        out.extend(blob)
+
+    enc_slots = []
+    for owner, slot_name, rhash in (slot_entries or []):
+        buf = bytearray()
+        buf.extend(encode_pubkey48(owner))
+        buf.extend(encode_string(slot_name))
+        buf.extend(encode_hash32(rhash))
+        enc_slots.append(bytes(buf))
+    enc_slots.sort()
+    out.extend(encode_uint32(len(enc_slots)))
+    for blob in enc_slots:
+        out.extend(blob)
+
+    enc_holdings = []
+    for (hid, origin, owner, rhash, bal, fres, r0, r1, r2, r3, wake, created, steps) in (holding_entries or []):
+        buf = bytearray()
+        buf.extend(encode_hash32(hid))
+        buf.extend(encode_pubkey48(origin))
+        buf.extend(encode_pubkey48(owner))
+        buf.extend(encode_hash32(rhash))
+        buf.extend(encode_uint64(int(bal)))
+        buf.extend(encode_uint64(int(fres)))
+        buf.extend(encode_uint64(int(r0)))
+        buf.extend(encode_uint64(int(r1)))
+        buf.extend(encode_uint64(int(r2)))
+        buf.extend(encode_uint64(int(r3)))
+        buf.extend(encode_uint64(int(wake)))
+        buf.extend(encode_uint64(int(created)))
+        buf.extend(encode_uint64(int(steps)))
+        enc_holdings.append(bytes(buf))
+    enc_holdings.sort()
+    out.extend(encode_uint32(len(enc_holdings)))
+    for blob in enc_holdings:
+        out.extend(blob)
+
+    out.extend(encode_uint64(int(resolved_count)))
+    out.extend(encode_hash32(resolved_acc))
+    return blake3(bytes(out)).digest()

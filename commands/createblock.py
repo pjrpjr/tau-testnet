@@ -535,6 +535,10 @@ def _create_block_locked(allow_empty: bool = False, wake_if_due: bool = False) -
         book = getattr(lm, "retractable_transfers", None)
         has_due = getattr(book, "has_due", None)
         empty_ok = bool(has_due is not None and has_due(block_number, block_timestamp) is True)
+        if not empty_ok:
+            pbook = getattr(lm, "payments", None)
+            p_due = getattr(pbook, "has_due", None)
+            empty_ok = bool(p_due is not None and p_due(block_timestamp) is True)
 
     # A settled row in the batch is rejected at apply and can seal an empty
     # block.

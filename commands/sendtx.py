@@ -26,6 +26,17 @@ from consensus.rule_offers import (
     RULE_OFFER_TX_TYPES,
 )
 from consensus.retractable import TX_TYPE_RETRACT_TRANSFER, TX_TYPE_RETRACTABLE_TRANSFER, RETRACTABLE_TX_TYPES
+from consensus.payment_rules import (
+    TX_TYPE_PAYMENT_RULE_REGISTER,
+    TX_TYPE_PAYMENT_RULE_REVOKE,
+    TX_TYPE_PAYMENT_STEP,
+    PAYMENT_TX_TYPES,
+    PaymentRuleEntry,
+    TRIGGER_ARRIVAL,
+    MIN_SWEEP_STEP_FEE,
+    build_payment_inputs,
+    decode_step_outputs,
+)
 from consensus.approvals import (
     APPROVAL_TX_TYPES,
     approval_slots_active,
@@ -44,6 +55,7 @@ KNOWN_TX_TYPES = frozenset(
     | set(APPROVAL_TX_TYPES)
     | set(RULE_CHANGE_TX_TYPES)
     | set(RETRACTABLE_TX_TYPES)
+    | set(PAYMENT_TX_TYPES)
 )
 # `approval_request` pays: it parks a transfer and is the ONLY charge for it, so
 # execution later is free and there is no second fee to drift. `transfer_vote` is
@@ -54,6 +66,7 @@ FEE_BEARING_TX_TYPES = frozenset(
     {"user_tx", TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RETRACTABLE_TRANSFER,
      TX_TYPE_RULE_CHANGE_REQUEST}
     | set(RULE_OFFER_TX_TYPES)
+    | set(PAYMENT_TX_TYPES)
 )
 from db import add_mempool_tx
 from network import bus as network_bus
@@ -1080,6 +1093,27 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                 if refusal is not None:
                     return refusal
 
+        elif tx_type == TX_TYPE_PAYMENT_RULE_REGISTER:
+            if not tau_force_test and not skip_tau_eval:
+                import tau_payment
+                reg_text = (admission_eval.data or {}).get("rule_text")
+                exp_outs = (admission_eval.data or {}).get("declared_outputs")
+                if reg_text:
+                    try:
+                        build_res = tau_payment.get_payment_evaluator("admission").validate(
+                            reg_text, expected_outputs=exp_outs,
+                        )
+                    except Exception as exc:
+                        return _qt_err(
+                            "ADMISSION_UNAVAILABLE",
+                            f"Payment rule validation unavailable: {exc}",
+                        )
+                    if not build_res.ok:
+                        return _qt_err(
+                            "PAYMENT_RULE_INVALID",
+                            f"Payment rule failed native engine build/probe: {build_res.error}",
+                        )
+
         elif tx_type in ("user_tx", TX_TYPE_RETRACTABLE_TRANSFER):
             # --- Tau Validation (Deterministic Two-Step) ---
 
@@ -1366,10 +1400,11 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                         # --- Fee Estimation (o9 consensus + o8 custom) ---
                         # Same tau_outputs dict: zero extra roundtrips.
                         try:
-                            estimated_fee_total += fees.parse_consensus_fee(
+                            step_cons_fee = fees.parse_consensus_fee(
                                 tau_outputs.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
                                 context=f"queue transfer #{i+1}",
-                            ) + fees.parse_custom_fee(
+                            )
+                            estimated_fee_total += step_cons_fee + fees.parse_custom_fee(
                                 tau_outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
                                 context=f"queue transfer #{i+1}",
                             )
@@ -1380,6 +1415,57 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                                 "FEE_RULE_ERROR",
                                 f"Consensus fee rule failure: {fee_exc}",
                             )
+
+                        # --- Recipient Arrival Payment Rule Check (fail-closed) ---
+                        if tx_type == "user_tx":
+                            _arr_from = tau_input_dict['from_addr']
+                            _arr_to = tau_input_dict['to_addr']
+                            _arr_amt = int(tau_input_dict['amount'])
+                            arrival_row = tip_view.get_payment_slot(_arr_to, "arrival")
+                            if arrival_row is not None and not tau_force_test and not skip_tau_eval:
+                                import tau_payment
+                                arr_rule = PaymentRuleEntry(
+                                    rule_hash=bytes.fromhex(arrival_row["rule_hash"]),
+                                    owner_pubkey=arrival_row["owner_pubkey"],
+                                    rule_text=arrival_row["rule_text"],
+                                    payees=tuple(arrival_row["payees"]),
+                                    sub_rules=tuple(bytes.fromhex(x) for x in arrival_row["sub_rules"]),
+                                )
+                                arr_inputs = build_payment_inputs(
+                                    trigger_kind=TRIGGER_ARRIVAL,
+                                    amount=_arr_amt,
+                                    block_timestamp=admission_ts,
+                                    block_height=tip_view.next_block_height,
+                                    caller_pubkey=_arr_from,
+                                    origin_sender=_arr_from,
+                                    rule_owner=_arr_to,
+                                )
+                                try:
+                                    step_res = tau_payment.get_payment_evaluator("admission").evaluate(
+                                        arr_rule.rule_text, arr_inputs, key=arrival_row["rule_hash"],
+                                    )
+                                except Exception as exc:
+                                    return _qt_err(
+                                        "ADMISSION_UNAVAILABLE",
+                                        f"Recipient payment arrival rule unavailable: {exc}",
+                                    )
+                                decoded = decode_step_outputs(
+                                    step_res.outputs,
+                                    arr_rule,
+                                    available_balance=_arr_amt,
+                                    block_timestamp=admission_ts,
+                                    sweep_step_fee=max(step_cons_fee, MIN_SWEEP_STEP_FEE),
+                                    sub_rule_exists=lambda h: tip_view.get_payment_rule(h.hex()) is not None,
+                                )
+                                if not decoded.accepted:
+                                    return _qt_err(
+                                        "PAYMENT_ARRIVAL_REFUSED",
+                                        (
+                                            f"Transfer #{i+1} refused by recipient arrival payment rule: "
+                                            f"{decoded.reason}"
+                                        ),
+                                        transfer_index=i + 1,
+                                    )
                     logger.info("All Tau transfer validations successful.")
                     facts.fee_estimated = tx_type in FEE_BEARING_TX_TYPES
 

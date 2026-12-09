@@ -25,6 +25,9 @@ from commands import (
     getretractable,
     getretractableid,
     getretractables,
+    getpaymentrule,
+    getpaymentholding,
+    getpaymentholdings,
 )
 from errors import DependencyError
 from network import BootstrapPeer, NetworkConfig
@@ -86,6 +89,9 @@ class ServiceContainer:
         "getretractable": getretractable,
         "getretractables": getretractables,
         "getretractableid": getretractableid,
+        "getpaymentrule": getpaymentrule,
+        "getpaymentholding": getpaymentholding,
+        "getpaymentholdings": getpaymentholdings,
         # Advisory, node-local, and engine-driving -- rate-limited accordingly
         # in server.py.
         "getapprovalslots": getapprovalslots,

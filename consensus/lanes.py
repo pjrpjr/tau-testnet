@@ -38,6 +38,7 @@ SLOW_TX_TYPES = frozenset({
     "rule_offer_accept",
     "rule_change_request",
     "consensus_rule_update",
+    "payment_rule_register",
 })
 
 # `retractable_transfer` and `retract_transfer` are absent too, i.e. FAST: a park
@@ -66,6 +67,8 @@ TAU_EVALUATING_TX_TYPES = frozenset({
     "transfer_vote",
     "retractable_transfer",
     "rule_change_request",
+    "payment_rule_register",
+    "payment_step",
 })
 
 

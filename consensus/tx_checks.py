@@ -9,6 +9,7 @@ from typing import Any, Optional, Tuple
 
 from consensus.approvals import TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RULE_CHANGE_REQUEST
 from consensus.retractable import TX_TYPE_RETRACTABLE_TRANSFER
+from consensus.payment_rules import TX_TYPE_PAYMENT_RULE_REGISTER
 from consensus.rule_offers import TX_TYPE_RULE_OFFER
 from consensus import bls
 
@@ -65,6 +66,10 @@ def _recipient_keys(tx: dict) -> list:
         if isinstance(approvers, dict):
             keys.extend(("approver", key) for key in approvers.values())
         return keys
+    if tx_type == TX_TYPE_PAYMENT_RULE_REGISTER:
+        payees = tx.get("payees")
+        if isinstance(payees, list):
+            return [(f"payees[{i}]", key) for i, key in enumerate(payees)]
     return []
 
 

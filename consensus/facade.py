@@ -489,3 +489,148 @@ class TipAdmissionView:
             "WHERE recipient_pubkey = ?",
             (pubkey,),
         )
+
+    # -- Programmable payment queries (Bounty 01) ----------------------------
+
+    def get_payment_rule(self, rule_hash_hex: str) -> Optional[dict]:
+        try:
+            with db._db_lock:
+                row = db._db_conn.execute(
+                    "SELECT rule_hash, owner_pubkey, rule_text, payees_json, sub_rules_json "
+                    "FROM payment_rules_v1 WHERE rule_hash = ?",
+                    (rule_hash_hex,),
+                ).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        import json as _json
+        return {
+            "rule_hash": row[0],
+            "owner_pubkey": row[1],
+            "rule_text": row[2],
+            "payees": _json.loads(row[3]),
+            "sub_rules": _json.loads(row[4]),
+        }
+
+    def get_payment_slot(self, owner_pubkey: str, rule_slot: str) -> Optional[dict]:
+        try:
+            with db._db_lock:
+                row = db._db_conn.execute(
+                    "SELECT s.rule_slot, r.rule_hash, r.owner_pubkey, r.rule_text, "
+                    "r.payees_json, r.sub_rules_json "
+                    "FROM payment_slots_v1 s JOIN payment_rules_v1 r ON s.rule_hash = r.rule_hash "
+                    "WHERE s.owner_pubkey = ? AND s.rule_slot = ?",
+                    (owner_pubkey, rule_slot),
+                ).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        import json as _json
+        return {
+            "rule_slot": row[0],
+            "rule_hash": row[1],
+            "owner_pubkey": row[2],
+            "rule_text": row[3],
+            "payees": _json.loads(row[4]),
+            "sub_rules": _json.loads(row[5]),
+        }
+
+    def get_payment_slots_for_owner(self, owner_pubkey: str) -> list:
+        try:
+            with db._db_lock:
+                rows = db._db_conn.execute(
+                    "SELECT s.rule_slot, r.rule_hash, r.rule_text, r.payees_json, r.sub_rules_json "
+                    "FROM payment_slots_v1 s JOIN payment_rules_v1 r ON s.rule_hash = r.rule_hash "
+                    "WHERE s.owner_pubkey = ? ORDER BY s.rule_slot",
+                    (owner_pubkey,),
+                ).fetchall()
+        except Exception:
+            return []
+        import json as _json
+        return [
+            {
+                "rule_slot": r[0],
+                "rule_hash": r[1],
+                "rule_text": r[2],
+                "payees": _json.loads(r[3]),
+                "sub_rules": _json.loads(r[4]),
+            }
+            for r in rows
+        ]
+
+    def get_payment_holding(self, holding_id_hex: str) -> Optional[dict]:
+        try:
+            with db._db_lock:
+                row = db._db_conn.execute(
+                    "SELECT holding_id, origin_sender, rule_owner, pinned_rule_hash, "
+                    "balance, fee_reserve, r0, r1, r2, r3, wake_at_ts, created_at_ts, step_count "
+                    "FROM payment_holdings_v1 WHERE holding_id = ?",
+                    (holding_id_hex,),
+                ).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        return {
+            "holding_id": row[0],
+            "origin_sender": row[1],
+            "rule_owner": row[2],
+            "pinned_rule_hash": row[3],
+            "balance": int(row[4]),
+            "fee_reserve": int(row[5]),
+            "r0": int(row[6]),
+            "r1": int(row[7]),
+            "r2": int(row[8]),
+            "r3": int(row[9]),
+            "wake_at_ts": int(row[10]),
+            "created_at_ts": int(row[11]),
+            "step_count": int(row[12]),
+            "status": "open",
+        }
+
+    def get_payment_holdings_for(self, pubkey: str) -> list:
+        try:
+            with db._db_lock:
+                rows = db._db_conn.execute(
+                    "SELECT holding_id, origin_sender, rule_owner, pinned_rule_hash, "
+                    "balance, fee_reserve, r0, r1, r2, r3, wake_at_ts, created_at_ts, step_count "
+                    "FROM payment_holdings_v1 "
+                    "WHERE origin_sender = ? OR rule_owner = ? "
+                    "ORDER BY wake_at_ts ASC, holding_id ASC",
+                    (pubkey, pubkey),
+                ).fetchall()
+        except Exception:
+            return []
+        return [
+            {
+                "holding_id": r[0],
+                "origin_sender": r[1],
+                "rule_owner": r[2],
+                "pinned_rule_hash": r[3],
+                "balance": int(r[4]),
+                "fee_reserve": int(r[5]),
+                "r0": int(r[6]),
+                "r1": int(r[7]),
+                "r2": int(r[8]),
+                "r3": int(r[9]),
+                "wake_at_ts": int(r[10]),
+                "created_at_ts": int(r[11]),
+                "step_count": int(r[12]),
+                "status": "open",
+            }
+            for r in rows
+        ]
+
+    def payment_slot_count(self, owner_pubkey: str) -> int:
+        return self._retractable_scalar(
+            "SELECT COUNT(*) FROM payment_slots_v1 WHERE owner_pubkey = ?",
+            (owner_pubkey,),
+        )
+
+    def payment_rule_count(self) -> int:
+        return self._retractable_scalar("SELECT COUNT(*) FROM payment_rules_v1")
+
+    def payment_holding_count(self) -> int:
+        return self._retractable_scalar("SELECT COUNT(*) FROM payment_holdings_v1")

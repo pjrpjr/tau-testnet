@@ -43,6 +43,40 @@ from .retractable import (
     parse_retract_transfer,
     parse_retractable_transfer,
 )
+from .payment_rules import (
+    LEG_MODE_DIRECT_PAY,
+    LEG_MODE_OPEN_HOLDING,
+    LEG_MODE_PAY_TO_OWNER,
+    LEG_MODE_REFUND_TO_ORIGIN,
+    MAX_ARRIVAL_STEPS_PER_BLOCK,
+    MAX_HOLDING_DRAW_STEPS_PER_BLOCK,
+    MAX_HOLDING_WAKE_WINDOW_SECONDS,
+    MAX_PAYMENT_REGISTRATIONS_PER_BLOCK,
+    MAX_SWEEP_STEPS_PER_BLOCK,
+    MAX_TOTAL_PAYMENT_STEPS_PER_BLOCK,
+    MIN_SWEEP_STEP_FEE,
+    OUTCOME_CLOSED_RULE,
+    OUTCOME_CLOSED_SWEEP_FORCED,
+    OUTCOME_CLOSED_ZERO_BALANCE,
+    PAYMENT_TX_TYPES,
+    PaymentBook,
+    PaymentHolding,
+    PaymentRuleEntry,
+    PaymentRuleError,
+    TRIGGER_ARRIVAL,
+    TRIGGER_CLAIM_DRAW,
+    TRIGGER_CLOCK_SWEEP,
+    TX_TYPE_PAYMENT_RULE_REGISTER,
+    TX_TYPE_PAYMENT_RULE_REVOKE,
+    TX_TYPE_PAYMENT_STEP,
+    build_payment_inputs,
+    decode_step_outputs,
+    parse_payment_rule_register,
+    parse_payment_rule_revoke,
+    parse_payment_step,
+    screen_payment_rule_text,
+)
+from .serialization import compute_payment_holding_id
 from .rule_offers import (
     RULE_OFFER_TX_TYPES,
     RuleOfferDecision,
@@ -74,6 +108,7 @@ FEE_BEARING_TX_TYPES = frozenset(
     {"user_tx", TX_TYPE_APPROVAL_REQUEST, TX_TYPE_RETRACTABLE_TRANSFER,
      TX_TYPE_RULE_CHANGE_REQUEST}
     | set(RULE_OFFER_TX_TYPES)
+    | set(PAYMENT_TX_TYPES)
 )
 
 
@@ -90,6 +125,7 @@ _LIFECYCLE_TX_TYPES = frozenset(
     | set(RULE_OFFER_TX_TYPES)
     | set(APPROVAL_TX_TYPES)
     | set(RULE_CHANGE_TX_TYPES)
+    | set(PAYMENT_TX_TYPES)
 )
 from consensus.tx_checks import apply_tx_error
 from consensus import bls
@@ -252,9 +288,257 @@ def _retractable_book(lm) -> Optional[RetractableBook]:
     return book if isinstance(book, RetractableBook) else None
 
 
+def _payment_book(lm) -> Optional[PaymentBook]:
+    book = getattr(lm, "payments", None)
+    return book if isinstance(book, PaymentBook) else None
+
+
 def _escrow_total(lm) -> int:
     book = _retractable_book(lm)
-    return book.escrow_total() if book is not None else 0
+    pbook = _payment_book(lm)
+    return (book.escrow_total() if book is not None else 0) + (
+        pbook.escrow_total() if pbook is not None else 0
+    )
+
+
+def _apply_payment_legs(
+    decoded,
+    rule: PaymentRuleEntry,
+    *,
+    pbook: PaymentBook,
+    origin_sender: str,
+    rule_owner: str,
+    nonce_tag: str,
+    block_height: int,
+    block_timestamp: int,
+    credit_fn,
+) -> Tuple[bool, str, int, List[Dict[str, Any]]]:
+    """Generic single-hop action leg executor shared by arrivals, draws, and sweeps.
+
+    Returns (ok, error, total_emitted, events). Mutates `pbook` and invokes `credit_fn`
+    ONLY after checking capacity for every OPEN_HOLDING leg so failure is atomic.
+    """
+    open_legs = [leg for leg in decoded.legs if leg.mode == LEG_MODE_OPEN_HOLDING]
+    if open_legs:
+        if pbook.owner_holding_count(rule_owner) + len(open_legs) > 32:
+            return False, "owner open holding cap exceeded", 0, []
+        if len(pbook.holdings) + len(open_legs) > 4096:
+            return False, "global open holding cap exceeded", 0, []
+
+    total_emitted = 0
+    events: List[Dict[str, Any]] = []
+    for leg in decoded.legs:
+        total_emitted += leg.amount + leg.fee_reserve
+        if leg.mode == LEG_MODE_DIRECT_PAY:
+            credit_fn(rule.payees[leg.slot], leg.amount)
+        elif leg.mode == LEG_MODE_REFUND_TO_ORIGIN:
+            credit_fn(origin_sender, leg.amount)
+        elif leg.mode == LEG_MODE_PAY_TO_OWNER:
+            credit_fn(rule_owner, leg.amount)
+        elif leg.mode == LEG_MODE_OPEN_HOLDING:
+            sub_hash = rule.sub_rules[leg.slot]
+            hid = compute_payment_holding_id(
+                origin_sender,
+                rule_owner,
+                sub_hash,
+                nonce_tag,
+                leg.index,
+                block_height,
+                block_timestamp,
+            )
+            holding = PaymentHolding(
+                holding_id=hid,
+                origin_sender=origin_sender,
+                rule_owner=rule_owner,
+                pinned_rule_hash=sub_hash,
+                balance=leg.amount,
+                fee_reserve=leg.fee_reserve,
+                r0=decoded.next_r0,
+                r1=decoded.next_r1,
+                r2=decoded.next_r2,
+                r3=decoded.next_r3,
+                wake_at_ts=decoded.next_wake_at,
+                created_at_ts=block_timestamp,
+                step_count=0,
+            )
+            pbook.open_holding(holding)
+            events.append({
+                "holding_id": hid.hex(),
+                "event_kind": "opened",
+                "detail": {
+                    "balance": leg.amount,
+                    "fee_reserve": leg.fee_reserve,
+                    "wake_at_ts": decoded.next_wake_at,
+                    "origin_sender": origin_sender,
+                    "rule_owner": rule_owner,
+                },
+            })
+    return True, "", total_emitted, events
+
+
+def _sweep_due_payment_holdings(
+    lm,
+    balances,
+    sequences,
+    height: int,
+    timestamp: int,
+    proposer_pubkey: str,
+    sweep_step_fee: int,
+    remaining_step_budget: int,
+) -> List[Dict[str, Any]]:
+    """Deterministic consensus clock sweep for due payment holdings.
+
+    Runs at end-of-block apply with ZERO user transactions required (offline owner
+    guarantee). Bounded by min(MAX_SWEEP_STEPS_PER_BLOCK, remaining_step_budget)
+    with canonical (wake_at_ts, holding_id) ordering and deterministic carry-over.
+    """
+    pbook = _payment_book(lm)
+    if pbook is None or not pbook.has_due(timestamp):
+        return []
+    cap = min(MAX_SWEEP_STEPS_PER_BLOCK, max(0, int(remaining_step_budget)))
+    if cap <= 0:
+        return []
+
+    import tau_payment
+
+    grant = faucet.amount(lm)
+    eff_fee = max(int(sweep_step_fee), MIN_SWEEP_STEP_FEE)
+    fee_ben = lm.effective_fee_beneficiary() if hasattr(lm, "effective_fee_beneficiary") else ""
+    beneficiary = fee_ben or proposer_pubkey
+    events: List[Dict[str, Any]] = []
+
+    def _credit(addr: str, amt: int) -> None:
+        if amt <= 0:
+            return
+        balances[addr] = faucet.spendable(balances, sequences, addr, grant) + amt
+
+    due_list = pbook.due_holdings(timestamp, limit=cap)
+    for holding in due_list:
+        rule = pbook.get_rule(holding.pinned_rule_hash)
+        # Deduct sweep step fee from fee_reserve first -> proposer/beneficiary.
+        fee_paid = min(eff_fee, holding.fee_reserve)
+        rem_reserve = holding.fee_reserve - fee_paid
+        if fee_paid > 0:
+            _credit(beneficiary, fee_paid)
+
+        decoded = None
+        if rule is not None and not tau_manager.is_force_test_enabled():
+            inputs = build_payment_inputs(
+                trigger_kind=TRIGGER_CLOCK_SWEEP,
+                amount=0,
+                block_timestamp=timestamp,
+                block_height=height,
+                caller_pubkey="",
+                origin_sender=holding.origin_sender,
+                rule_owner=holding.rule_owner,
+                holding=PaymentHolding(
+                    holding_id=holding.holding_id,
+                    origin_sender=holding.origin_sender,
+                    rule_owner=holding.rule_owner,
+                    pinned_rule_hash=holding.pinned_rule_hash,
+                    balance=holding.balance,
+                    fee_reserve=rem_reserve,
+                    r0=holding.r0,
+                    r1=holding.r1,
+                    r2=holding.r2,
+                    r3=holding.r3,
+                    wake_at_ts=holding.wake_at_ts,
+                    created_at_ts=holding.created_at_ts,
+                    step_count=holding.step_count,
+                ),
+            )
+            step_res = tau_payment.get_payment_evaluator("apply").evaluate(
+                rule.rule_text, inputs, key=rule.rule_hash.hex(),
+            )
+            decoded = decode_step_outputs(
+                step_res.outputs,
+                rule,
+                available_balance=holding.balance,
+                block_timestamp=timestamp,
+                sweep_step_fee=eff_fee,
+                holding=holding,
+                sub_rule_exists=lambda h: pbook.get_rule(h) is not None,
+            )
+
+        rem_balance = holding.balance
+        legs_ok = False
+        if decoded is not None and decoded.accepted:
+            legs_ok, _, total_emitted, leg_events = _apply_payment_legs(
+                decoded,
+                rule,
+                pbook=pbook,
+                origin_sender=holding.origin_sender,
+                rule_owner=holding.rule_owner,
+                nonce_tag=f"swp:{holding.holding_id.hex()}:{holding.step_count}",
+                block_height=height,
+                block_timestamp=timestamp,
+                credit_fn=_credit,
+            )
+            if legs_ok:
+                rem_balance = holding.balance - total_emitted
+                events.extend(leg_events)
+
+        can_stay_open = (
+            decoded is not None
+            and decoded.accepted
+            and legs_ok
+            and decoded.close_flag == 0
+            and rem_balance > 0
+            and rem_reserve >= eff_fee
+            and timestamp < decoded.next_wake_at <= timestamp + MAX_HOLDING_WAKE_WINDOW_SECONDS
+        )
+        if can_stay_open:
+            pbook.update_holding(
+                PaymentHolding(
+                    holding_id=holding.holding_id,
+                    origin_sender=holding.origin_sender,
+                    rule_owner=holding.rule_owner,
+                    pinned_rule_hash=holding.pinned_rule_hash,
+                    balance=rem_balance,
+                    fee_reserve=rem_reserve,
+                    r0=decoded.next_r0,
+                    r1=decoded.next_r1,
+                    r2=decoded.next_r2,
+                    r3=decoded.next_r3,
+                    wake_at_ts=decoded.next_wake_at,
+                    created_at_ts=holding.created_at_ts,
+                    step_count=holding.step_count + 1,
+                )
+            )
+            events.append({
+                "holding_id": holding.holding_id.hex(),
+                "event_kind": "swept_rescheduled",
+                "detail": {
+                    "balance": rem_balance,
+                    "fee_reserve": rem_reserve,
+                    "fee_paid": fee_paid,
+                    "next_wake_at": decoded.next_wake_at,
+                },
+            })
+        else:
+            # Terminal close: refund ANY remaining principal + unused fee_reserve to origin_sender!
+            if rem_balance > 0:
+                _credit(holding.origin_sender, rem_balance)
+            if rem_reserve > 0:
+                _credit(holding.origin_sender, rem_reserve)
+            if decoded is not None and decoded.accepted and legs_ok and decoded.close_flag == 1:
+                outcome = OUTCOME_CLOSED_RULE
+            elif rem_balance == 0:
+                outcome = OUTCOME_CLOSED_ZERO_BALANCE
+            else:
+                outcome = OUTCOME_CLOSED_SWEEP_FORCED
+            pbook.close_holding(holding.holding_id, outcome)
+            events.append({
+                "holding_id": holding.holding_id.hex(),
+                "event_kind": "closed_sweep",
+                "detail": {
+                    "outcome": outcome,
+                    "fee_paid": fee_paid,
+                    "refunded_balance": rem_balance,
+                    "refunded_fee_reserve": rem_reserve,
+                },
+            })
+    return events
 
 
 def _release_due_retractables(lm, balances, sequences, height, timestamp) -> List[str]:
@@ -923,6 +1207,47 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         released_retractables = _release_due_retractables(
             lm, t_bals, t_seqs, block.header.block_number, block.header.timestamp
         )
+        payment_steps_used = int(
+            (getattr(exec_result.snapshot, "metadata", None) or {}).get("payment_steps_used", 0)
+        )
+        block_sweep_fee = int(
+            (getattr(exec_result.snapshot, "metadata", None) or {}).get("payment_base_fee", 0)
+        )
+        if block_sweep_fee == 0 and _payment_book(lm) is not None and _payment_book(lm).has_due(block.header.timestamp):
+            # Measure active consensus o9 fee once for this block's sweep if no tx measured it.
+            _swp_session = session if session is not None else getattr(proposal, "session", None)
+            if _swp_session is None:
+                _swp_session = tau_session.InProcessSession(manager=tau_manager)
+            if _swp_session is not None and _swp_session.ready(timeout=5):
+                try:
+                    with tau_manager.tau_comm_lock:
+                        _swp_out = _swp_session.evaluate(
+                            {
+                                1: "0", 2: "0", 3: "0", 4: "0",
+                                5: str(block.header.timestamp),
+                                12: "{ #x" + str(block.header.proposer_pubkey) + " }:bv[384]",
+                            },
+                            multi=True,
+                            apply_rules_update=False,
+                        )
+                    block_sweep_fee = fees.parse_consensus_fee(
+                        _swp_out.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
+                        context=f"block #{block.header.block_number} payment sweep",
+                    )
+                except FeeRuleError:
+                    raise
+                except Exception:
+                    block_sweep_fee = 0
+        swept_payment_events = _sweep_due_payment_holdings(
+            lm,
+            t_bals,
+            t_seqs,
+            block.header.block_number,
+            block.header.timestamp,
+            block.header.proposer_pubkey,
+            max(block_sweep_fee, MIN_SWEEP_STEP_FEE),
+            MAX_TOTAL_PAYMENT_STEPS_PER_BLOCK - payment_steps_used,
+        )
         _release_rule_changes(
             lm, block.header.block_number, block.header.timestamp,
             getattr(
@@ -982,6 +1307,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
             if event and id(tx) in accepted_obj:
                 retractable_events.append(event)
         retractable_events.extend((rid, "released") for rid in released_retractables)
+        payment_events = []
+        for i, tx in enumerate(block.transactions):
+            pevs = (exec_result.receipts.get(tx_receipt_key(tx, i)) or {}).get("payment_events")
+            if pevs and id(tx) in accepted_obj:
+                payment_events.extend(pevs)
+        payment_events.extend(swept_payment_events)
 
         # 3. Post-State Materialization Layer
         
@@ -1140,6 +1471,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 "consensus_rules_state": next_cons_rules,
                 "active_consensus_id": next_active_consensus_id,
                 "retractable_events": retractable_events,
+                "payment_events": payment_events,
             }
         )
         
@@ -1153,6 +1485,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 "activated_updates": [u.update_id_hex for u in newly_active],
                 "released_retractables": released_retractables,
                 "retractable_events": retractable_events,
+                "payment_events": payment_events,
             },
             mempool_hints={"safe_to_drop": accepted_ids + skipped_ids}
         )
@@ -1561,6 +1894,14 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 )
             return lifecycle_mgr
 
+        payment_budget = {
+            "regs": 0,
+            "arrivals": 0,
+            "draws": 0,
+            "total": 0,
+            "base_fee": 0,
+        }
+
         for i, tx in enumerate(transactions):
             # One branch per transaction. Its journal child, allocator child and
             # state delta resolve together; a rejection that already stepped the
@@ -1912,7 +2253,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
 
             def _execute_fee_era_transfer(from_addr, to_addr, amount_val,
                                           slot_values=None, overrides=None,
-                                          escrow=False):
+                                          escrow=False, transfer_index=0):
                 """Execute ONE transfer under the fee model. True to continue.
 
                 Extracted verbatim from the user_tx transfer loop so the
@@ -1976,10 +2317,12 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         tx_receipt["logs"].append(
                             f"Tau(transfer) o1: {tau_outputs.get(1)}"
                         )
-                        step_fee = fees.parse_consensus_fee(
+                        step_cons_fee = fees.parse_consensus_fee(
                             tau_outputs.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
                             context=f"tx {tx_id}",
-                        ) + fees.parse_custom_fee(
+                        )
+                        payment_budget["base_fee"] = max(payment_budget["base_fee"], step_cons_fee)
+                        step_fee = step_cons_fee + fees.parse_custom_fee(
                             tau_outputs.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
                             context=f"tx {tx_id}",
                         )
@@ -2043,9 +2386,114 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         execution_success = False
                         tx_receipt["logs"].append("Transfer balance state failed (insufficient)")
                         return False
-                    staged_writes[from_addr] = current_from - amount
-                    if not escrow:
-                        staged_writes[to_addr] = _read_bal(to_addr) + amount
+
+                    # Recipient arrival payment rule hook (generic, single-hop, fail-closed).
+                    pbook_read = _payment_book(lifecycle_mgr)
+                    arrival_rule = (
+                        pbook_read.get_arrival_rule(to_addr)
+                        if (not escrow and pbook_read is not None)
+                        else None
+                    )
+                    if arrival_rule is not None and not tau_manager.is_force_test_enabled():
+                        if (
+                            payment_budget["arrivals"] >= MAX_ARRIVAL_STEPS_PER_BLOCK
+                            or payment_budget["total"] >= MAX_TOTAL_PAYMENT_STEPS_PER_BLOCK
+                        ):
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                            tx_receipt["reason"] = "payment_block_budget_exceeded"
+                            tx_receipt["logs"].append("Payment arrival step budget exceeded for block")
+                            return False
+                        est_fee = sum(fee_components)
+                        if fee_limit_int is not None and est_fee > fee_limit_int:
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                            tx_receipt["reason"] = "fee_limit_exceeded"
+                            tx_receipt["logs"].append(f"Fee {est_fee} exceeds fee_limit {fee_limit_int}")
+                            return False
+                        if current_from < est_fee:
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                            tx_receipt["reason"] = "insufficient_funds_for_fee"
+                            tx_receipt["logs"].append("Insufficient funds for fee before arrival rule")
+                            return False
+
+                        import tau_payment
+
+                        arr_inputs = build_payment_inputs(
+                            trigger_kind=TRIGGER_ARRIVAL,
+                            amount=amount,
+                            block_timestamp=int(block_timestamp or 0),
+                            block_height=int(block_height or 0),
+                            caller_pubkey=from_addr,
+                            origin_sender=from_addr,
+                            rule_owner=to_addr,
+                        )
+                        step_res = tau_payment.get_payment_evaluator("apply").evaluate(
+                            arrival_rule.rule_text, arr_inputs, key=arrival_rule.rule_hash.hex(),
+                        )
+                        payment_budget["arrivals"] += 1
+                        payment_budget["total"] += 1
+                        eff_sweep_fee = max(payment_budget["base_fee"], MIN_SWEEP_STEP_FEE)
+                        decoded = decode_step_outputs(
+                            step_res.outputs,
+                            arrival_rule,
+                            available_balance=amount,
+                            block_timestamp=int(block_timestamp or 0),
+                            sweep_step_fee=eff_sweep_fee,
+                            sub_rule_exists=lambda h: pbook_read.get_rule(h) is not None,
+                        )
+                        if not decoded.accepted:
+                            # Fail CLOSED: credit is NEVER left free to to_addr.
+                            # Sender still pays evaluated fee and increments sequence.
+                            staged_writes.clear()
+                            tx_receipt["reason"] = "payment_arrival_refused"
+                            tx_receipt["logs"].append(
+                                f"Arrival payment rule refused ({decoded.reason}); credit NOT applied"
+                            )
+                            return False
+
+                        pbook_w = _lifecycle_for_write().payments
+                        staged_writes[from_addr] = current_from - amount
+
+                        def _credit_staged(addr: str, amt: int) -> None:
+                            if amt > 0:
+                                staged_writes[addr] = _read_bal(addr) + amt
+
+                        legs_ok, legs_err, total_emitted, leg_events = _apply_payment_legs(
+                            decoded,
+                            arrival_rule,
+                            pbook=pbook_w,
+                            origin_sender=from_addr,
+                            rule_owner=to_addr,
+                            nonce_tag=f"arr:{tx.get('sequence_number', 0)}:{transfer_index}",
+                            block_height=int(block_height or 0),
+                            block_timestamp=int(block_timestamp or 0),
+                            credit_fn=_credit_staged,
+                        )
+                        if not legs_ok:
+                            staged_writes.clear()
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                            tx_receipt["reason"] = "payment_arrival_failed"
+                            tx_receipt["logs"].append(f"Arrival legs failed: {legs_err}")
+                            return False
+                        rem = amount - total_emitted
+                        if rem > 0:
+                            _credit_staged(to_addr, rem)
+                        if leg_events:
+                            tx_receipt.setdefault("payment_events", []).extend(leg_events)
+                        tx_receipt["logs"].append(
+                            f"Arrival payment rule applied ({len(decoded.legs)} legs, routed={total_emitted}, rem={rem})"
+                        )
+                    else:
+                        staged_writes[from_addr] = current_from - amount
+                        if not escrow:
+                            staged_writes[to_addr] = _read_bal(to_addr) + amount
                 except FeeRuleError:
                     raise
                 except Exception as e:
@@ -2654,6 +3102,343 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 "Retractable transfer retracted: " + request.retractable_id.hex()
                             )
 
+            elif tx_type in PAYMENT_TX_TYPES:
+                operations = {}
+                if accepted_in_block and not hard_reject:
+                    pbook_w = _lifecycle_for_write().payments
+                    if tx_type == TX_TYPE_PAYMENT_RULE_REGISTER:
+                        if payment_budget["regs"] >= MAX_PAYMENT_REGISTRATIONS_PER_BLOCK:
+                            tx_receipt["reason"] = "payment_reg_budget_exceeded"
+                            tx_receipt["logs"].append("Payment rule registration budget exceeded for block")
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                        else:
+                            try:
+                                reg = parse_payment_rule_register(tx)
+                                screen = screen_payment_rule_text(reg.rule_text)
+                            except PaymentRuleError as exc:
+                                tx_receipt["reason"] = "payment_rule_invalid"
+                                tx_receipt["logs"].append(f"Payment rule invalid: {exc}")
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                            else:
+                                r1_body = lifecycle_mgr.rule_offers.clause_for(
+                                    reg.owner_pubkey, tau_defs.authority_index(1)
+                                )
+                                r1_blocked = False
+                                r1_detail = ""
+                                if r1_body:
+                                    r1_blocked, r1_detail = sender_policy.clause_blocks(
+                                        r1_body,
+                                        sender_policy.change_inputs(
+                                            tau_defs.RULE_CHANGE_KIND_SET_PAYMENT_RULE,
+                                            int(block_timestamp or 0),
+                                        ),
+                                        pool="apply",
+                                        timeout=getattr(_session, "request_budget", None),
+                                    )
+                                ok_reg, reg_err = pbook_w.can_register(reg)
+                                if r1_blocked:
+                                    tx_receipt["reason"] = "rule_change_blocked"
+                                    tx_receipt["logs"].append(f"R1 blocked payment rule register: {r1_detail}")
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    execution_success = False
+                                elif not ok_reg:
+                                    tx_receipt["reason"] = "payment_rule_not_registered"
+                                    tx_receipt["logs"].append(f"Payment rule cannot register: {reg_err}")
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    execution_success = False
+                                else:
+                                    build_ok = True
+                                    build_err = ""
+                                    if not tau_manager.is_force_test_enabled():
+                                        import tau_payment
+                                        bres = tau_payment.get_payment_evaluator("apply").validate(
+                                            reg.rule_text,
+                                            expected_outputs=sorted(f"o{idx}" for idx in screen.declared_outputs),
+                                        )
+                                        build_ok, build_err = bres.ok, bres.error
+                                    if not build_ok:
+                                        tx_receipt["reason"] = "payment_rule_build_failed"
+                                        tx_receipt["logs"].append(f"Payment rule build failed: {build_err}")
+                                        accepted_in_block = False
+                                        hard_reject = True
+                                        execution_success = False
+                                    else:
+                                        entry = pbook_w.register_rule(reg)
+                                        payment_budget["regs"] += 1
+                                        tx_receipt["logs"].append(
+                                            f"Payment rule registered slot={reg.rule_slot} hash={entry.rule_hash.hex()}"
+                                        )
+
+                    elif tx_type == TX_TYPE_PAYMENT_RULE_REVOKE:
+                        try:
+                            rev = parse_payment_rule_revoke(tx)
+                        except PaymentRuleError as exc:
+                            tx_receipt["reason"] = "payment_revoke_invalid"
+                            tx_receipt["logs"].append(f"Payment revoke invalid: {exc}")
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                        else:
+                            r1_body = lifecycle_mgr.rule_offers.clause_for(
+                                rev.owner_pubkey, tau_defs.authority_index(1)
+                            )
+                            r1_blocked = False
+                            r1_detail = ""
+                            if r1_body:
+                                r1_blocked, r1_detail = sender_policy.clause_blocks(
+                                    r1_body,
+                                    sender_policy.change_inputs(
+                                        tau_defs.RULE_CHANGE_KIND_REVOKE_PAYMENT_RULE,
+                                        int(block_timestamp or 0),
+                                    ),
+                                    pool="apply",
+                                    timeout=getattr(_session, "request_budget", None),
+                                )
+                            if r1_blocked:
+                                tx_receipt["reason"] = "rule_change_blocked"
+                                tx_receipt["logs"].append(f"R1 blocked payment rule revoke: {r1_detail}")
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                            elif not pbook_w.revoke_slot(rev.owner_pubkey, rev.rule_slot):
+                                tx_receipt["reason"] = "payment_rule_unknown"
+                                tx_receipt["logs"].append(f"No payment rule in slot {rev.rule_slot}")
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                            else:
+                                tx_receipt["logs"].append(f"Payment rule revoked slot={rev.rule_slot}")
+
+                    else:  # TX_TYPE_PAYMENT_STEP
+                        if (
+                            payment_budget["draws"] >= MAX_HOLDING_DRAW_STEPS_PER_BLOCK
+                            or payment_budget["total"] >= MAX_TOTAL_PAYMENT_STEPS_PER_BLOCK
+                        ):
+                            tx_receipt["reason"] = "payment_block_budget_exceeded"
+                            tx_receipt["logs"].append("Payment step budget exceeded for block")
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                        else:
+                            try:
+                                pstep = parse_payment_step(tx)
+                            except PaymentRuleError as exc:
+                                tx_receipt["reason"] = "payment_step_invalid"
+                                tx_receipt["logs"].append(f"Invalid payment_step: {exc}")
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                            else:
+                                holding = pbook_w.get_holding(pstep.holding_id)
+                                if holding is None:
+                                    tx_receipt["reason"] = "payment_holding_unknown"
+                                    tx_receipt["logs"].append(
+                                        f"Unknown or closed holding {pstep.holding_id.hex()}"
+                                    )
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    execution_success = False
+                                else:
+                                    # Measure consensus fee BEFORE running Tau payment rule so
+                                    # underfunded / under-limit callers cannot trigger free evals.
+                                    pre_fee = 0
+                                    if charge_fee:
+                                        fee_q_inputs = {
+                                            1: "0", 2: _parent_bal(sender), 3: "0", 4: "0",
+                                            **({16: _since_last_transfer(sender)} if cooldown_active else {}),
+                                            5: str(block_timestamp),
+                                            12: "{ #x" + str(sender) + " }:bv[384]",
+                                        }
+                                        if not _session.ready(timeout=5):
+                                            if not replay_mode:
+                                                raise FeeRuleError(
+                                                    f"Tau unavailable measuring fee for payment_step (tx {tx_id})"
+                                                )
+                                        else:
+                                            with tau_manager.tau_comm_lock:
+                                                fq_out = _session.evaluate(
+                                                    fee_q_inputs, multi=True, apply_rules_update=False,
+                                                )
+                                            cons_f = fees.parse_consensus_fee(
+                                                fq_out.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
+                                                context=f"tx {tx_id} payment_step",
+                                            )
+                                            payment_budget["base_fee"] = max(payment_budget["base_fee"], cons_f)
+                                            pre_fee = cons_f + fees.parse_custom_fee(
+                                                fq_out.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
+                                                context=f"tx {tx_id} payment_step",
+                                            )
+                                        fee_components.append(pre_fee)
+                                        fee_already_measured = True
+                                        if fee_limit_int is not None and pre_fee > fee_limit_int:
+                                            accepted_in_block = False
+                                            hard_reject = True
+                                            execution_success = False
+                                            tx_receipt["reason"] = "fee_limit_exceeded"
+                                            tx_receipt["logs"].append(
+                                                f"Fee {pre_fee} exceeds fee_limit {fee_limit_int}"
+                                            )
+                                        elif _read_bal(sender) < pre_fee:
+                                            accepted_in_block = False
+                                            hard_reject = True
+                                            execution_success = False
+                                            tx_receipt["reason"] = "insufficient_funds_for_fee"
+                                            tx_receipt["logs"].append(
+                                                f"Insufficient balance for fee: need {pre_fee}"
+                                            )
+
+                                    if accepted_in_block and not hard_reject and not tau_manager.is_force_test_enabled():
+                                        import tau_payment
+                                        rule = pbook_w.get_rule(holding.pinned_rule_hash)
+                                        if rule is None:
+                                            accepted_in_block = False
+                                            hard_reject = True
+                                            execution_success = False
+                                            tx_receipt["reason"] = "payment_rule_missing"
+                                            tx_receipt["logs"].append("Pinned rule missing for holding")
+                                        else:
+                                            p_inputs = build_payment_inputs(
+                                                trigger_kind=TRIGGER_CLAIM_DRAW,
+                                                amount=pstep.amount,
+                                                block_timestamp=int(block_timestamp or 0),
+                                                block_height=int(block_height or 0),
+                                                caller_pubkey=sender,
+                                                origin_sender=holding.origin_sender,
+                                                rule_owner=holding.rule_owner,
+                                                holding=holding,
+                                            )
+                                            step_res = tau_payment.get_payment_evaluator("apply").evaluate(
+                                                rule.rule_text, p_inputs, key=rule.rule_hash.hex(),
+                                            )
+                                            payment_budget["draws"] += 1
+                                            payment_budget["total"] += 1
+                                            eff_sweep_fee = max(payment_budget["base_fee"], MIN_SWEEP_STEP_FEE)
+                                            decoded = decode_step_outputs(
+                                                step_res.outputs,
+                                                rule,
+                                                available_balance=holding.balance,
+                                                block_timestamp=int(block_timestamp or 0),
+                                                sweep_step_fee=eff_sweep_fee,
+                                                holding=holding,
+                                                sub_rule_exists=lambda h: pbook_w.get_rule(h) is not None,
+                                            )
+                                            if not decoded.accepted:
+                                                # Refused evaluation: holding unchanged, caller STILL pays pre_fee!
+                                                tx_receipt["reason"] = "payment_step_refused"
+                                                tx_receipt["logs"].append(
+                                                    f"Payment step refused ({decoded.reason}); caller charged fee {pre_fee}"
+                                                )
+                                                tx_receipt.setdefault("payment_events", []).append({
+                                                    "holding_id": holding.holding_id.hex(),
+                                                    "event_kind": "step_refused",
+                                                    "detail": {
+                                                        "caller": sender,
+                                                        "amount": pstep.amount,
+                                                        "reason": decoded.reason,
+                                                        "fee_charged": pre_fee,
+                                                    },
+                                                })
+                                            else:
+                                                def _credit_step(addr: str, amt: int) -> None:
+                                                    if amt > 0:
+                                                        staged_writes[addr] = _read_bal(addr) + amt
+
+                                                # Pre-check wake window if staying open
+                                                rem_bal_est = holding.balance - sum(
+                                                    l.amount + l.fee_reserve for l in decoded.legs
+                                                )
+                                                stay_open = (decoded.close_flag == 0 and rem_bal_est > 0)
+                                                new_wake = decoded.next_wake_at if decoded.next_wake_at > 0 else holding.wake_at_ts
+                                                ts_now = int(block_timestamp or 0)
+                                                if stay_open and not (ts_now < new_wake <= ts_now + MAX_HOLDING_WAKE_WINDOW_SECONDS):
+                                                    tx_receipt["reason"] = "payment_step_refused"
+                                                    tx_receipt["logs"].append(
+                                                        f"Payment step refused (invalid next_wake_at={new_wake}); caller charged fee {pre_fee}"
+                                                    )
+                                                else:
+                                                    legs_ok, legs_err, total_emitted, leg_events = _apply_payment_legs(
+                                                        decoded,
+                                                        rule,
+                                                        pbook=pbook_w,
+                                                        origin_sender=holding.origin_sender,
+                                                        rule_owner=holding.rule_owner,
+                                                        nonce_tag=f"stp:{holding.holding_id.hex()}:{holding.step_count}",
+                                                        block_height=int(block_height or 0),
+                                                        block_timestamp=ts_now,
+                                                        credit_fn=_credit_step,
+                                                    )
+                                                    if not legs_ok:
+                                                        staged_writes.clear()
+                                                        tx_receipt["reason"] = "payment_step_refused"
+                                                        tx_receipt["logs"].append(
+                                                            f"Payment step refused ({legs_err}); caller charged fee {pre_fee}"
+                                                        )
+                                                    else:
+                                                        rem_bal = holding.balance - total_emitted
+                                                        if leg_events:
+                                                            tx_receipt.setdefault("payment_events", []).extend(leg_events)
+                                                        if decoded.close_flag == 1 or rem_bal == 0:
+                                                            if rem_bal > 0:
+                                                                _credit_step(holding.origin_sender, rem_bal)
+                                                            if holding.fee_reserve > 0:
+                                                                _credit_step(holding.origin_sender, holding.fee_reserve)
+                                                            outcome = (
+                                                                OUTCOME_CLOSED_RULE if decoded.close_flag == 1
+                                                                else OUTCOME_CLOSED_ZERO_BALANCE
+                                                            )
+                                                            pbook_w.close_holding(holding.holding_id, outcome)
+                                                            tx_receipt.setdefault("payment_events", []).append({
+                                                                "holding_id": holding.holding_id.hex(),
+                                                                "event_kind": "closed_step",
+                                                                "detail": {
+                                                                    "caller": sender,
+                                                                    "emitted": total_emitted,
+                                                                    "refunded_balance": rem_bal,
+                                                                    "refunded_fee_reserve": holding.fee_reserve,
+                                                                },
+                                                            })
+                                                        else:
+                                                            pbook_w.update_holding(
+                                                                PaymentHolding(
+                                                                    holding_id=holding.holding_id,
+                                                                    origin_sender=holding.origin_sender,
+                                                                    rule_owner=holding.rule_owner,
+                                                                    pinned_rule_hash=holding.pinned_rule_hash,
+                                                                    balance=rem_bal,
+                                                                    fee_reserve=holding.fee_reserve,
+                                                                    r0=decoded.next_r0,
+                                                                    r1=decoded.next_r1,
+                                                                    r2=decoded.next_r2,
+                                                                    r3=decoded.next_r3,
+                                                                    wake_at_ts=new_wake,
+                                                                    created_at_ts=holding.created_at_ts,
+                                                                    step_count=holding.step_count + 1,
+                                                                )
+                                                            )
+                                                            tx_receipt.setdefault("payment_events", []).append({
+                                                                "holding_id": holding.holding_id.hex(),
+                                                                "event_kind": "step_applied",
+                                                                "detail": {
+                                                                    "caller": sender,
+                                                                    "amount": pstep.amount,
+                                                                    "emitted": total_emitted,
+                                                                    "balance": rem_bal,
+                                                                    "r0": decoded.next_r0,
+                                                                    "r1": decoded.next_r1,
+                                                                    "r2": decoded.next_r2,
+                                                                    "r3": decoded.next_r3,
+                                                                },
+                                                            })
+                                                        tx_receipt["logs"].append(
+                                                            f"Payment step applied holding={holding.holding_id.hex()[:16]} emitted={total_emitted} rem={rem_bal}"
+                                                        )
+
             elif tx_type == 'consensus_rule_vote':
                 vote = parse_consensus_rule_vote(tx)
                 if vote and sender:
@@ -2939,13 +3724,14 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                         # transfer, tx-atomic balance staging (writes commit
                         # only if the whole tx is accepted — a mid-tx
                         # failure must not pollute the overlay/state hash).
-                        for transfer in transfers_op_data:
+                        for t_idx, transfer in enumerate(transfers_op_data):
                             if not (isinstance(transfer, (list, tuple)) and len(transfer) == 3):
                                 continue
                             from_addr, to_addr, amount_val = transfer
                             if not _execute_fee_era_transfer(
                                 from_addr, to_addr, amount_val,
                                 slot_values=_approval_slot_values(),
+                                transfer_index=t_idx,
                             ):
                                 break
                     elif isinstance(transfers_op_data, list):
@@ -3284,7 +4070,13 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         new_snapshot = TauStateSnapshot(
             state_hash=compute_state_hash(current_tau_bytes),
             tau_bytes=current_tau_bytes,
-            metadata={**snapshot.metadata, "poa": True, "last_tx_count": len(accepted_txs)},
+            metadata={
+                **snapshot.metadata,
+                "poa": True,
+                "last_tx_count": len(accepted_txs),
+                "payment_steps_used": payment_budget["total"],
+                "payment_base_fee": payment_budget["base_fee"],
+            },
         )
         
         return TauExecutionResult(

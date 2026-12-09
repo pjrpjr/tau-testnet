@@ -37,6 +37,11 @@ from consensus.retractable import (
     TX_TYPE_RETRACT_TRANSFER,
     TX_TYPE_RETRACTABLE_TRANSFER,
 )
+from consensus.payment_rules import (
+    TX_TYPE_PAYMENT_RULE_REGISTER,
+    TX_TYPE_PAYMENT_RULE_REVOKE,
+    TX_TYPE_PAYMENT_STEP,
+)
 from consensus.rule_offers import (
     TX_TYPE_RULE_OFFER,
     TX_TYPE_RULE_OFFER_ACCEPT,
@@ -123,6 +128,16 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
         signing_dict["release_at_time"] = payload.get("release_at_time")
     elif tx_type == TX_TYPE_RETRACT_TRANSFER:
         signing_dict["retractable_id"] = payload.get("retractable_id")
+    elif tx_type == TX_TYPE_PAYMENT_RULE_REGISTER:
+        signing_dict["rule_slot"] = payload.get("rule_slot")
+        signing_dict["rule_text"] = payload.get("rule_text")
+        signing_dict["payees"] = payload.get("payees", [])
+        signing_dict["sub_rules"] = payload.get("sub_rules", [])
+    elif tx_type == TX_TYPE_PAYMENT_RULE_REVOKE:
+        signing_dict["rule_slot"] = payload.get("rule_slot")
+    elif tx_type == TX_TYPE_PAYMENT_STEP:
+        signing_dict["holding_id"] = payload.get("holding_id")
+        signing_dict["amount"] = payload.get("amount")
 
     return json.dumps(signing_dict, sort_keys=True, separators=(",", ":")).encode()
 

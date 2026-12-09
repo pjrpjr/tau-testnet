@@ -69,6 +69,18 @@ from consensus.retractable import (
     parse_retractable_transfer,
     validate_park_shape,
 )
+from consensus.payment_rules import (
+    MAX_PAYMENT_RULES_PER_ACCOUNT,
+    MAX_PAYMENT_RULES_TOTAL,
+    TX_TYPE_PAYMENT_RULE_REGISTER,
+    TX_TYPE_PAYMENT_RULE_REVOKE,
+    TX_TYPE_PAYMENT_STEP,
+    PaymentRuleError,
+    parse_payment_rule_register,
+    parse_payment_rule_revoke,
+    parse_payment_step,
+    screen_payment_rule_text,
+)
 from consensus.tx_checks import check_transfer, validate_bls_pubkey
 from consensus.governance import (
     normalize_validator_delta,
@@ -143,16 +155,24 @@ def _streams_referenced(rule_text: str, tokens) -> List[str]:
 
 # o0 is the revision ack and o1-o4 the builtin transfer verdicts; a user rule
 # writing one displaces the builtin for every sender. o8 stays open: it is the
-# user custom-fee lane.
+# user custom-fee lane. o300..o322 belong exclusively to isolated payment rules.
 CONSENSUS_OWNED_OUTPUT_STREAMS = ("o0", "o1", "o2", "o3", "o4", "o6", "o7", "o9")
+PAYMENT_OWNED_OUTPUT_STREAMS = tuple(
+    f"o{idx}" for idx in range(tau_defs.PAYMENT_BAND_MIN, tau_defs.PAYMENT_BAND_MAX + 1)
+)
 
 
 def screen_reserved_rule_outputs(rule_text: str) -> Optional[str]:
-    """Error text when a user_tx rule writes a consensus-owned output stream."""
+    """Error text when a user_tx rule writes a consensus-owned or payment-band output stream."""
     forbidden_out = _streams_referenced(rule_text, CONSENSUS_OWNED_OUTPUT_STREAMS)
     if forbidden_out:
         return (
             f"user_tx rule text references reserved consensus output stream '{forbidden_out[0]}'."
+        )
+    payment_out = _streams_referenced(rule_text, PAYMENT_OWNED_OUTPUT_STREAMS)
+    if payment_out:
+        return (
+            f"user_tx rule text references reserved payment-band output stream '{payment_out[0]}'."
         )
     return None
 
@@ -1712,6 +1732,109 @@ def validate_retract_transfer_payload(
     return success({"retractable_id": request.retractable_id.hex()})
 
 
+def _payment_r1_guard_error(tip_view: TipAdmissionView, owner: str, kind: int) -> Optional[str]:
+    """If `owner` installed an R1 authority guard, payment rule changes (kinds 12/13)
+    must pass R1 on i1=kind, failing closed if R1 blocks."""
+    r1_body = tip_view.clause_for(owner, tau_defs.authority_index(1))
+    if not r1_body:
+        return None
+    from consensus import sender_policy
+    import time as _time
+    blocked, detail = sender_policy.clause_blocks(
+        r1_body,
+        sender_policy.change_inputs(kind, int(_time.time())),
+        pool="admission",
+    )
+    if blocked:
+        return f"R1 authority guard blocked payment rule change kind {kind} ({detail})"
+    return None
+
+
+def validate_payment_rule_register_payload(
+    payload: Dict, tip_view: TipAdmissionView
+) -> AdmissionResult:
+    try:
+        reg = parse_payment_rule_register(payload)
+    except PaymentRuleError as exc:
+        return format_error(f"Malformed payment_rule_register: {exc}", code="PAYMENT_RULE_INVALID")
+    try:
+        screen = screen_payment_rule_text(reg.rule_text)
+    except PaymentRuleError as exc:
+        return format_error(f"Payment rule rejected by TFDS screen: {exc}", code="PAYMENT_RULE_INVALID")
+
+    r1_err = _payment_r1_guard_error(
+        tip_view, reg.owner_pubkey, tau_defs.RULE_CHANGE_KIND_SET_PAYMENT_RULE
+    )
+    if r1_err:
+        return format_error(r1_err, code="RULE_CHANGE_BLOCKED")
+
+    for sub_hash in reg.sub_rules:
+        sub_row = tip_view.get_payment_rule(sub_hash.hex())
+        if sub_row is None:
+            return format_error(
+                f"sub_rule {sub_hash.hex()} is not registered.",
+                code="PAYMENT_SUB_RULE_UNKNOWN",
+            )
+        if sub_row["owner_pubkey"] != reg.owner_pubkey:
+            return format_error(
+                f"sub_rule {sub_hash.hex()} is not owned by sender.",
+                code="PAYMENT_SUB_RULE_FORBIDDEN",
+            )
+
+    existing_slot = tip_view.get_payment_slot(reg.owner_pubkey, reg.rule_slot)
+    if existing_slot is None and tip_view.payment_slot_count(reg.owner_pubkey) >= MAX_PAYMENT_RULES_PER_ACCOUNT:
+        return format_error(
+            f"Account already has {MAX_PAYMENT_RULES_PER_ACCOUNT} active payment rule slots.",
+            code="PAYMENT_RULE_LIMIT",
+        )
+    rhash_hex = reg.rule_hash.hex()
+    if tip_view.get_payment_rule(rhash_hex) is None and tip_view.payment_rule_count() >= MAX_PAYMENT_RULES_TOTAL:
+        return format_error("Payment rule registry is full.", code="PAYMENT_REGISTRY_FULL")
+
+    return success({
+        "rule_hash": rhash_hex,
+        "rule_slot": reg.rule_slot,
+        "rule_text": reg.rule_text,
+        "declared_outputs": sorted(f"o{i}" for i in screen.declared_outputs),
+    })
+
+
+def validate_payment_rule_revoke_payload(
+    payload: Dict, tip_view: TipAdmissionView
+) -> AdmissionResult:
+    try:
+        rev = parse_payment_rule_revoke(payload)
+    except PaymentRuleError as exc:
+        return format_error(f"Malformed payment_rule_revoke: {exc}", code="INVALID_PARAMS")
+    r1_err = _payment_r1_guard_error(
+        tip_view, rev.owner_pubkey, tau_defs.RULE_CHANGE_KIND_REVOKE_PAYMENT_RULE
+    )
+    if r1_err:
+        return format_error(r1_err, code="RULE_CHANGE_BLOCKED")
+    if tip_view.get_payment_slot(rev.owner_pubkey, rev.rule_slot) is None:
+        return format_error(
+            f"No active payment rule in slot '{rev.rule_slot}'.",
+            code="PAYMENT_RULE_UNKNOWN",
+        )
+    return success({"rule_slot": rev.rule_slot})
+
+
+def validate_payment_step_payload(
+    payload: Dict, tip_view: TipAdmissionView
+) -> AdmissionResult:
+    try:
+        step = parse_payment_step(payload)
+    except PaymentRuleError as exc:
+        return format_error(f"Malformed payment_step: {exc}", code="INVALID_PARAMS")
+    holding = tip_view.get_payment_holding(step.holding_id.hex())
+    if holding is None:
+        return format_error(
+            f"Unknown or closed payment holding {step.holding_id.hex()}.",
+            code="PAYMENT_HOLDING_UNKNOWN",
+        )
+    return success({"holding_id": step.holding_id.hex(), "amount": step.amount})
+
+
 # Two types carried a height deadline before this was general, each with its own
 # window, and those windows are what their senders and tests already use. The
 # generic ceiling applies to everything else.
@@ -1822,6 +1945,15 @@ def validate_mempool_admission(
 
     elif tx_type == TX_TYPE_RETRACT_TRANSFER:
          return validate_retract_transfer_payload(payload, tip_view)
+
+    elif tx_type == TX_TYPE_PAYMENT_RULE_REGISTER:
+         return validate_payment_rule_register_payload(payload, tip_view)
+
+    elif tx_type == TX_TYPE_PAYMENT_RULE_REVOKE:
+         return validate_payment_rule_revoke_payload(payload, tip_view)
+
+    elif tx_type == TX_TYPE_PAYMENT_STEP:
+         return validate_payment_step_payload(payload, tip_view)
 
     else:
          return format_error(f"Unknown or unsupported tx_type exclusively restricted natively: {tx_type}")
