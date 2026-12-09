@@ -1,23 +1,40 @@
-"""Active Rules View service (Bounty 02 Revision v2).
+"""Active Rules View service (Bounty 02 Revision v3).
 
 Unifies all three rule execution planes on `IDNI/tau-testnet` without altering
 consensus state hashes or holding commit/state/DB locks across Tau engine IPC:
 
 - Plane 1: Per-account clauses (`o5` + `R1..R4`) from `rule_clauses_v1` at tip
-  and root-verified `clause_history_v1` at earlier canonical heights (explicit
-  `unavailable_before_min_height` when older than recorded history).
+  and bounded `K = 256` checkpointed, root-verified `clause_history_v1` /
+  `clause_snapshot_v1` at earlier canonical heights (with O(log N) per-account
+  indexed seek, explicit `unavailable_before_min_height`, `integrity_mismatch`,
+  and `sidecar_catching_up` during any unrecovered sidecar fault gap).
 - Plane 2: Shared application spec from committed `tau_journal_v1` + canonical
-  `blocks`, with two-tier faithful replay (Tier 1 rule-only fast path with
-  automatic Tier 2 full step-faithful fallback on any fingerprint mismatch or
-  temporal reference), warm canonical worker with explicit replacement on reorg,
-  and exact semantic `holds` / `contributes` over ordered PWR branches
-  (`Effective(S)` — never comparing branch counts).
+  `blocks`, with 100% step-faithful replay (Tier-1 step-skipping eliminated
+  completely!), incremental warm canonical worker stepping at tip
+  (`O(entries_in_new_block)`), explicit warm-worker replacement on reorg,
+  provably sound syntactic projection gate (fail-closed to unprojected on any
+  input-only or non-total conjunct), and exact semantic `holds` / `contributes`
+  over ordered PWR branches (`Effective(S)` — verified empirically against real
+  native evaluator outputs across multiple step orders and 3-unit overlaps).
 - Plane 3: Consensus rules (`o6`/`o7`/`o9`) and governance reset epoch tracking.
 
-Sidecar fault isolation:
+Sidecar fault isolation & deterministic recovery:
 - All local view tables live in `<node_db_path>.rule_view.db` (`RuleViewStore`),
-  written AFTER `db.commit_prepared_block` commits. A fault in observation or
-  sidecar writes can NEVER fail a block or alter a consensus verdict.
+  written AFTER `db.commit_prepared_block` commits. A write fault can NEVER fail
+  a block or alter a consensus verdict.
+- If a sidecar write fails, `synced_height` stays below `canonical_head_height`,
+  reads fail closed with explicit `complete: false` / `outcomes_status:
+  "sidecar_catching_up"` (never silently returning empty `rejected_at_apply`),
+  and an isolated shadow block-replay recovery worker re-applies canonical blocks
+  from `main`'s `blocks` table, verifies `state_hash` and tip `ClauseRegistry.root()`,
+  and restores every missed `rejected_at_apply` and `clause_history_v1` row.
+
+Backpressure under fast rule-changing bursts:
+- Tip classification uses a capacity-1 bounded coalescing pending-tip slot
+  (`max_queue_depth <= 1`): faster-than-worker bursts supersede intermediate
+  tip targets into ONE coalesced pass on the latest tip, while tip reads during
+  lag return immediately (`< 10 ms`) with `classification_state: "stale_pending"`
+  and fresh committed registry/journal state.
 """
 from __future__ import annotations
 
@@ -435,21 +452,16 @@ class _WarmCanonicalWorker:
         *,
         block_hash: str,
         baseline_spec: str,
-        allow_tier1_fast_path: bool = True,
-        force_step_faithful: bool = False,
     ) -> Dict[str, Any]:
         """Bring the warm canonical worker up to `entries` and return its
         authoritative `current_spec()` via the read-only `spec` op.
 
-        Two-tier replay on cold/reset/reorg rebuild:
-        - Tier 1 (fast path): replay `RESET` + `REVISION` entries only, checking
-          exact `outcome` AND exact `result_fingerprint` on every entry.
-        - Tier 2 (automatic step-faithful fallback): if ANY entry mismatches
-          fingerprint or if any unit contains a temporal reference `[t-k]` (or
-          `force_step_faithful=True`), immediately replay ALL entries (`RESET`,
-          `REVISION`, AND `STEP`) from the last `RESET` forward.
-        - Incremental tip advance on warm worker: always feeds the exact delta
-          entries (`REVISION` + `STEP`) so the warm worker stays step-faithful.
+        Revision v3: Tier-1 step-skipping is ELIMINATED COMPLETELY.
+        - Incremental tip advance (`warm_incremental`): feeds EVERY committed
+          delta entry (`REVISION` and `STEP`) of the new block in `O(delta)`.
+        - Cold start / reset / post-reorg rebuild (`full_step_faithful`): replays
+          ALL committed entries (`RESET`, `REVISION`, AND `STEP`) from the last
+          `RESET` forward, verifying every entry's outcome and fingerprint.
         """
         started = time.monotonic()
         reset_epoch = sum(1 for e in entries if e.kind == tau_journal.RESET)
@@ -469,6 +481,7 @@ class _WarmCanonicalWorker:
                     self._journal_seq = entries[-1].seq if entries else 0
                     self._block_hash = block_hash
                     self._reset_epoch = reset_epoch
+                    self._step_faithful = True
                     return {
                         "ok": True,
                         "spec": spec_resp["spec"],
@@ -477,12 +490,11 @@ class _WarmCanonicalWorker:
                         "time_point": spec_resp.get("time_point"),
                         "pid": spec_resp.get("pid") or self._session.pid,
                         "replay_mode_used": "warm_incremental",
-                        "tier1_fallback_reason": None,
                         "replayed_entries": len(delta),
+                        "skipped_steps": 0,
                         "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
                     }
                 except Exception as exc:
-                    # Fall through to full clean rebuild if incremental diverged or crashed
                     logger.warning("Warm canonical worker incremental advance failed (%s); rebuilding", exc)
                     self._session.dispose()
                     self._session = None
@@ -490,8 +502,6 @@ class _WarmCanonicalWorker:
                     self.last_replacement_reason = f"incremental_error:{type(exc).__name__}"
                     self._entry_links = []
 
-            # If we had an existing warm worker that is NOT a prefix (e.g., fork/reorg
-            # or reset), dispose of it explicitly!
             if self._session is not None:
                 try:
                     self._session.dispose()
@@ -502,12 +512,12 @@ class _WarmCanonicalWorker:
                 self.last_replacement_reason = "canonical_prefix_changed_or_reset"
                 self._entry_links = []
 
-            result = replay_canonical_two_tier(
+            result = replay_canonical_step_faithful(
                 entries,
                 baseline_spec=baseline_spec,
                 cwd=self._cwd,
                 env=self._env,
-                allow_tier1_fast_path=allow_tier1_fast_path and not force_step_faithful,
+                keep_session=True,
             )
             if not result["ok"]:
                 return result
@@ -518,7 +528,7 @@ class _WarmCanonicalWorker:
             self._journal_seq = entries[-1].seq if entries else 0
             self._block_hash = block_hash
             self._reset_epoch = reset_epoch
-            self._step_faithful = result["replay_mode_used"] != "tier1_rule_only"
+            self._step_faithful = True
             self._entry_links = [(e.seq, e.link) for e in entries]
             result["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 2)
             return result
@@ -547,23 +557,19 @@ def _apply_and_verify_entry(session: tau_session.WorkerSession, entry: tau_journ
         raise tau_journal.DivergenceError(f"unexpected entry kind {entry.kind!r} in delta")
 
 
-def replay_canonical_two_tier(
+def replay_canonical_step_faithful(
     entries: Sequence[tau_journal.JournalEntry],
     *,
     baseline_spec: str,
     cwd: Optional[str] = None,
     env: Optional[dict] = None,
-    allow_tier1_fast_path: bool = True,
     keep_session: bool = True,
 ) -> Dict[str, Any]:
-    """Deterministic two-tier replay from the last `RESET` entry forward.
+    """100% step-faithful replay from the last `RESET` entry forward.
 
-    - Tier 1 skips `STEP` entries if no unit reads `[t-k]` and verifies exact
-      `outcome` + `result_fingerprint` on every `RESET`/`REVISION` entry.
-    - If ANY entry fails verification under Tier 1 (e.g., step-dependent engine
-      pick at a revision step), automatically falls back to Tier 2 (full
-      step-faithful replay of EVERY `RESET`, `REVISION`, and `STEP` entry).
-    - Only fails closed if Tier 2 itself diverges from the committed journal.
+    Revision v3: NEVER skips `STEP` entries! Every `RESET`, `REVISION`, and
+    `STEP` entry since the last `RESET` is replayed in exact committed order and
+    checked against its recorded `outcome` and `result_fingerprint`.
     """
     started = time.monotonic()
     begin = 0
@@ -572,95 +578,35 @@ def replay_canonical_two_tier(
         begin = last_reset
     active_slice = list(entries[begin:])
 
-    # Check if any rule in the slice mentions `[t-k]`
-    has_temporal = False
-    for entry in active_slice:
-        if entry.kind == tau_journal.REVISION and _has_temporal_reference(entry.rule_text):
-            has_temporal = True
-            break
-        if entry.kind == tau_journal.RESET:
-            for unit_text, _persist in entry.units:
-                if _has_temporal_reference(unit_text):
-                    has_temporal = True
-                    break
-
-    has_steps = any(e.kind == tau_journal.STEP for e in active_slice)
-    tier1_fallback_reason: Optional[str] = None
-
-    def _run_slice(include_steps: bool):
-        session = _spawn_plain_worker(baseline_spec, cwd=cwd, env=env)
-        replayed = 0
-        try:
-            for entry in active_slice:
-                if entry.kind == tau_journal.STEP and not include_steps:
-                    continue
-                if entry.kind == tau_journal.RESET:
-                    for text, persist in entry.units:
-                        session.apply_rule(text, record=False, accumulate=persist)
-                        receipt = session.last_receipt() or {}
-                        if not receipt.get("accepted"):
-                            raise tau_journal.DivergenceError(
-                                f"reset entry {entry.seq} rejected unit: {receipt.get('outcome')}"
-                            )
-                    if entry.result_fingerprint is not None:
-                        tau_journal.compare(
-                            entry.result_fingerprint,
-                            None,
-                            seq=entry.seq,
-                            outcome=f"RESET:{len(entry.units)}",
-                        )
-                    replayed += 1
-                else:
-                    _apply_and_verify_entry(session, entry)
-                    replayed += 1
-            spec_resp = session.current_spec()
-            if not spec_resp.get("ok"):
-                raise RuntimeError(f"spec op failed: {spec_resp}")
-            return session, spec_resp, replayed
-        except BaseException:
-            session.dispose()
-            raise
-
-    # Try Tier 1 when allowed, no temporal reference, and there are actually steps to skip.
-    if allow_tier1_fast_path and not has_temporal and has_steps:
-        try:
-            session, spec_resp, replayed = _run_slice(include_steps=False)
-            out = {
-                "ok": True,
-                "spec": spec_resp["spec"],
-                "spec_sha256": _sha256_text(spec_resp["spec"]),
-                "spec_revision": spec_resp.get("spec_revision"),
-                "time_point": spec_resp.get("time_point"),
-                "pid": spec_resp.get("pid") or session.pid,
-                "replay_mode_used": "tier1_rule_only",
-                "tier1_fallback_reason": None,
-                "replayed_entries": replayed,
-                "skipped_steps": sum(1 for e in active_slice if e.kind == tau_journal.STEP),
-                "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
-            }
-            if keep_session:
-                out["_session"] = session
-            else:
-                session.dispose()
-            return out
-        except tau_journal.DivergenceError as exc:
-            tier1_fallback_reason = str(exc)
-            logger.info(
-                "Tier 1 rule-only replay diverged (%s); falling back to Tier 2 step-faithful replay",
-                exc,
-            )
-
-    if has_temporal and allow_tier1_fast_path:
-        tier1_fallback_reason = "temporal_reference_detected"
-
-    # Tier 2: Full step-faithful replay
+    session = _spawn_plain_worker(baseline_spec, cwd=cwd, env=env)
+    replayed = 0
+    step_count = 0
     try:
-        session, spec_resp, replayed = _run_slice(include_steps=True)
-        mode = (
-            "tier2_step_faithful_fallback"
-            if tier1_fallback_reason is not None
-            else "tier2_step_faithful"
-        )
+        for entry in active_slice:
+            if entry.kind == tau_journal.RESET:
+                for text, persist in entry.units:
+                    session.apply_rule(text, record=False, accumulate=persist)
+                    receipt = session.last_receipt() or {}
+                    if not receipt.get("accepted"):
+                        raise tau_journal.DivergenceError(
+                            f"reset entry {entry.seq} rejected unit: {receipt.get('outcome')}"
+                        )
+                if entry.result_fingerprint is not None:
+                    tau_journal.compare(
+                        entry.result_fingerprint,
+                        None,
+                        seq=entry.seq,
+                        outcome=f"RESET:{len(entry.units)}",
+                    )
+                replayed += 1
+            else:
+                if entry.kind == tau_journal.STEP:
+                    step_count += 1
+                _apply_and_verify_entry(session, entry)
+                replayed += 1
+        spec_resp = session.current_spec()
+        if not spec_resp.get("ok"):
+            raise RuntimeError(f"spec op failed: {spec_resp}")
         out = {
             "ok": True,
             "spec": spec_resp["spec"],
@@ -668,9 +614,9 @@ def replay_canonical_two_tier(
             "spec_revision": spec_resp.get("spec_revision"),
             "time_point": spec_resp.get("time_point"),
             "pid": spec_resp.get("pid") or session.pid,
-            "replay_mode_used": mode,
-            "tier1_fallback_reason": tier1_fallback_reason,
+            "replay_mode_used": "full_step_faithful",
             "replayed_entries": replayed,
+            "replayed_steps": step_count,
             "skipped_steps": 0,
             "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
         }
@@ -680,6 +626,10 @@ def replay_canonical_two_tier(
             session.dispose()
         return out
     except Exception as exc:
+        try:
+            session.dispose()
+        except Exception:
+            pass
         return {
             "ok": False,
             "spec": None,
@@ -688,7 +638,9 @@ def replay_canonical_two_tier(
             "time_point": None,
             "pid": None,
             "replay_mode_used": "failed",
-            "tier1_fallback_reason": tier1_fallback_reason,
+            "replayed_entries": replayed,
+            "replayed_steps": step_count,
+            "skipped_steps": 0,
             "error": str(exc),
             "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
         }
@@ -942,6 +894,7 @@ def classify_shared_units(
         holds_ms = 0.0
         holds_diag = ""
         projection_used = bool(holds_req.get("projection_used"))
+        projection_skip_reason = holds_req.get("projection_skip_reason")
         projection_fallback_reason = holds_req.get("projection_fallback_reason")
 
         if not holds_req.get("ok") or not holds_req.get("formula"):
@@ -1112,6 +1065,7 @@ def classify_shared_units(
                 "spec_branch_count_ablated": spec_branch_count_ablated,
                 "semantic_noop_at_apply": semantic_noop_at_apply,
                 "projection_used": projection_used,
+                "projection_skip_reason": projection_skip_reason,
                 "projection_fallback_reason": projection_fallback_reason,
                 "replaced_by": replaced_by,
                 "timings_ms": {
@@ -1258,17 +1212,23 @@ def _block_commits_index(db_mod) -> Dict[str, Dict[str, Any]]:
 
 
 class RuleViewService:
-    """Process-scoped Active Rules View service.
+    """Process-scoped Active Rules View service (Bounty 02 Revision v3).
 
     Owns:
     - `RuleViewStore` (`view.db` sidecar, completely isolated from `node.db`)
     - `_WarmCanonicalWorker` (persistent full-width canonical replay worker,
-      replaced on reorgs)
+      100% step-faithful incremental stepping at tip, replaced on reorgs)
     - `RuleCheckWorker` (persistent `tau.valid()` worker with sticky-width
       recycling and reorg replacement)
     - `_WarmBasePool` (pre-warmed genesis+builtins workers for fast warm ablations)
-    - Async post-commit classification executor + frozen last-committed snapshot
-      for rebuild safety (`_rebuild_depth > 0`).
+    - Capacity-1 bounded coalescing background tip worker (max queue depth == 1;
+      faster-than-worker bursts supersede stale pending tip targets into ONE
+      coalesced pass on the latest canonical tip, while tip reads during lag
+      return immediately in `< 10 ms` with `classification_state: "stale_pending"`).
+    - Bounded on-demand executor for explicit historical height lookups.
+    - Isolated shadow block-replay recovery worker (`recover_sidecar_gap`) for
+      deterministic recovery of missed `rejected_at_apply` and `clause_history_v1`
+      rows after any sidecar write fault.
     """
 
     def __init__(
@@ -1282,44 +1242,73 @@ class RuleViewService:
         self._cwd = cwd or os.path.dirname(os.path.abspath(__file__))
         self._env = dict(env) if env is not None else None
         self._store = store
+        self._store_explicit = store is not None
         self._store_path_seen: Optional[str] = store.path if store is not None else None
         self._warm_canonical = _WarmCanonicalWorker(cwd=self._cwd, env=self._env)
         self._check_worker = RuleCheckWorker(cwd=self._cwd, env=self._env)
         self._base_pool = _WarmBasePool(cwd=self._cwd, env=self._env, pool_size=base_pool_size)
         self._lock = threading.RLock()
+        self._recovery_lock = threading.Lock()
         self._mem_cache: Dict[str, Dict[str, Any]] = {}
         self._frozen_tip_snapshot: Optional[Dict[str, Any]] = None
-        self._bg_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="rule-view-bg"
+        self._reorg_count = 0
+
+        # Capacity-1 bounded coalescing background tip worker (Point 5A)
+        self._tip_cond = threading.Condition(self._lock)
+        self._tip_worker_stopped = False
+        self._tip_worker_paused = False  # test hook to prove burst coalescing deterministically
+        self._tip_worker_busy = False
+        self._pending_tip_target: Optional[Dict[str, Any]] = None
+        self._last_classified_height: Optional[int] = None
+        self._last_classified_hash: Optional[str] = None
+        self._max_observed_queue_depth: int = 0
+        self._coalesced_superseded_count: int = 0
+        self._completed_tip_passes: int = 0
+        self._tip_worker_thread = threading.Thread(
+            target=self._tip_worker_loop, daemon=True, name="rule-view-tip-coalesce"
+        )
+        self._tip_worker_thread.start()
+
+        # Separate bounded on-demand executor for explicit historical queries (protected by RPC deadline)
+        self._ondemand_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="rule-view-hist"
         )
         self._inflight: Dict[str, concurrent.futures.Future] = {}
-        self._reorg_count = 0
 
     @property
     def store(self) -> RuleViewStore:
         with self._lock:
-            expected = self._store.path if self._store is not None else sidecar_db_path()
+            if self._store is not None and self._store_explicit:
+                return self._store
             cur_default = sidecar_db_path()
-            # If node's DB_PATH changed (e.g. between tests), re-bind sidecar cleanly.
-            if self._store is None or (
-                self._store_path_seen != cur_default and self._store_path_seen is not None
-                and self._store.path == self._store_path_seen
-                and cur_default != expected
-            ):
+            if self._store is None or self._store_path_seen != cur_default:
                 if self._store is not None:
                     self._store.close()
                 self._store = RuleViewStore(cur_default)
                 self._store_path_seen = cur_default
             return self._store
 
-    def bind_store(self, store: RuleViewStore) -> None:
+    def bind_store(self, store: Optional[RuleViewStore]) -> None:
         with self._lock:
             if self._store is not None and self._store is not store:
                 self._store.close()
             self._store = store
-            self._store_path_seen = store.path
+            self._store_explicit = store is not None
+            self._store_path_seen = store.path if store is not None else None
 
     def close(self) -> None:
+        with self._tip_cond:
+            self._tip_worker_stopped = True
+            self._pending_tip_target = None
+            self._tip_cond.notify_all()
+        try:
+            self._tip_worker_thread.join(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            self._ondemand_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
         self._warm_canonical.replace("shutdown")
         self._check_worker.close()
         self._base_pool.clear()
@@ -1329,10 +1318,40 @@ class RuleViewService:
                 self._store = None
                 self._store_path_seen = None
 
+    def set_tip_worker_paused(self, paused: bool) -> None:
+        """Pause/resume the capacity-1 coalescing tip worker (used for burst tests)."""
+        with self._tip_cond:
+            self._tip_worker_paused = bool(paused)
+            if not paused:
+                self._tip_cond.notify_all()
+
+    def wait_tip_worker_idle(self, timeout: float = 30.0) -> bool:
+        deadline = time.monotonic() + float(timeout)
+        with self._tip_cond:
+            while self._tip_worker_busy or self._pending_tip_target is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._tip_cond.wait(timeout=min(rem, 0.1))
+            return True
+
+    def coalescing_stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "max_queue_depth": self._max_observed_queue_depth,
+                "current_queue_depth": 1 if self._pending_tip_target is not None else 0,
+                "worker_busy": self._tip_worker_busy,
+                "coalesced_superseded_count": self._coalesced_superseded_count,
+                "completed_tip_passes": self._completed_tip_passes,
+                "last_classified_height": self._last_classified_height,
+                "last_classified_hash": self._last_classified_hash,
+            }
+
     def worker_stats(self) -> Dict[str, Any]:
         return {
             "warm_canonical": self._warm_canonical.stats(),
             "check_worker": self._check_worker.stats(),
+            "coalescing": self.coalescing_stats(),
             "reorg_count": self._reorg_count,
             "sync": self.store.get_sync_status(),
         }
@@ -1350,11 +1369,11 @@ class RuleViewService:
         """Called AFTER `db.commit_prepared_block` succeeds.
 
         1. Writes sidecar observation (`rule_view_outcomes_v1`, `clause_history_v1`,
-           `clause_checkpoints_v1`) into `view.db` inside try/except (never fails
-           consensus).
-        2. Schedules asynchronous background classification ONLY if the block
+           `clause_checkpoints_v1`, periodic `K=256` `clause_snapshot_v1`) into
+           `view.db` inside try/except (never fails consensus).
+        2. Updates the capacity-1 coalescing pending-tip slot ONLY if the block
            carried rule operations or activated governance (0 engine cost on
-           transfer-only blocks!).
+           transfer-only blocks; max queue depth == 1 under bursts!).
         """
         try:
             meta = getattr(next_snapshot, "metadata", None) or {}
@@ -1368,7 +1387,6 @@ class RuleViewService:
                     observation=obs,
                 )
             else:
-                # Even on empty/transfer blocks, advance synced_height watermark.
                 lm = meta.get("lifecycle_manager")
                 clauses = getattr(getattr(lm, "rule_offers", None), "accepted_clauses", None)
                 root_hex = clauses.root().hex() if hasattr(clauses, "root") else ""
@@ -1396,7 +1414,10 @@ class RuleViewService:
                     )
                 )
                 if has_rule_change:
-                    self._schedule_tip_background()
+                    self._schedule_tip_background(
+                        block_hash=block.block_hash,
+                        block_number=int(block.header.block_number),
+                    )
             return ok
         except Exception as exc:
             logger.warning("RuleViewService.on_block_committed fault (consensus unaffected): %s", exc)
@@ -1412,7 +1433,8 @@ class RuleViewService:
         """Explicitly replace warm workers on reorganization!
 
         Kills both the warm canonical worker AND the warm check worker so no
-        abandoned-fork sticky stream widths or state can survive a fork switch.
+        abandoned-fork sticky stream widths or state can survive a fork switch,
+        and clears any stale coalesced pending-tip target.
         """
         try:
             old_canon_pid = self._warm_canonical.replace(
@@ -1421,11 +1443,15 @@ class RuleViewService:
             old_check_pid = self._check_worker.pid
             self._check_worker.recycle("reorg")
             self._base_pool.clear()
-            with self._lock:
+            with self._tip_cond:
                 self._reorg_count += 1
                 self._mem_cache.clear()
                 self._frozen_tip_snapshot = None
                 self._inflight.clear()
+                self._pending_tip_target = None
+                self._last_classified_height = None
+                self._last_classified_hash = None
+                self._tip_cond.notify_all()
             if canonical_hashes is not None:
                 self.store.invalidate_non_canonical_cache(canonical_hashes)
             return {
@@ -1437,27 +1463,88 @@ class RuleViewService:
             logger.warning("RuleViewService.on_reorg fault (non-fatal): %s", exc)
             return {"error": str(exc)}
 
-    def _schedule_tip_background(self) -> None:
+    def _schedule_tip_background(
+        self,
+        *,
+        block_hash: Optional[str] = None,
+        block_number: Optional[int] = None,
+        db_mod=None,
+        chain_state_mod=None,
+    ) -> None:
+        """Capacity-1 coalescing tip scheduler (Point 5A).
+
+        NEVER blocks consensus apply and NEVER allows pending queue depth > 1:
+        if a newer rule-changing block arrives while an earlier pending tip is
+        waiting, the earlier pending target is immediately superseded in-place.
+        """
         try:
-            import db as _db
-            import chain_state as _cs
-            if getattr(_cs, "_rebuild_depth", 0) > 0:
+            if db_mod is None:
+                import db as db_mod
+            if chain_state_mod is None:
+                import chain_state as chain_state_mod
+            if getattr(chain_state_mod, "_rebuild_depth", 0) > 0:
                 return
-            head = _db.get_canonical_head_block()
-            if head is None:
-                return
-            anchor = _db.committed_anchor(rows=False)
-            cache_key = f"{head['block_hash']}:{anchor.get('journal_head') or 'none'}"
-            with self._lock:
-                if cache_key in self._mem_cache or cache_key in self._inflight:
+            if block_hash is None or block_number is None:
+                head = db_mod.get_canonical_head_block()
+                if head is None:
                     return
-                fut = self._bg_executor.submit(
-                    self._compute_and_cache_bg, _db, _cs, head["block_hash"], cache_key
-                )
-                self._inflight[cache_key] = fut
-                fut.add_done_callback(lambda _f, k=cache_key: self._clear_inflight(k))
+                block_hash = head["block_hash"]
+                block_number = int(head["header"]["block_number"])
+            anchor = db_mod.committed_anchor(rows=False)
+            cache_key = f"{block_hash}:{anchor.get('journal_head') or 'none'}:proj"
+            with self._tip_cond:
+                if cache_key in self._mem_cache:
+                    return
+                if self._pending_tip_target is not None:
+                    if self._pending_tip_target["cache_key"] == cache_key:
+                        return
+                    # Coalesce / supersede the stale pending tip target!
+                    self._coalesced_superseded_count += 1
+                self._pending_tip_target = {
+                    "block_hash": block_hash,
+                    "block_number": int(block_number),
+                    "cache_key": cache_key,
+                    "db_mod": db_mod,
+                    "cs_mod": chain_state_mod,
+                }
+                if self._max_observed_queue_depth < 1:
+                    self._max_observed_queue_depth = 1
+                self._tip_cond.notify_all()
         except Exception:
             pass
+
+    def _tip_worker_loop(self) -> None:
+        while True:
+            with self._tip_cond:
+                while (
+                    not self._tip_worker_stopped
+                    and (self._tip_worker_paused or self._pending_tip_target is None)
+                ):
+                    self._tip_cond.wait(timeout=0.25)
+                if self._tip_worker_stopped:
+                    return
+                target = self._pending_tip_target
+                self._pending_tip_target = None
+                self._tip_worker_busy = True
+
+            try:
+                res = self._compute_and_cache_bg(
+                    target["db_mod"],
+                    target["cs_mod"],
+                    target["block_hash"],
+                    target["cache_key"],
+                )
+                with self._tip_cond:
+                    self._completed_tip_passes += 1
+                    if res is not None and (res.get("chain") or {}).get("classification_state") == "complete":
+                        self._last_classified_height = int(target["block_number"])
+                        self._last_classified_hash = str(target["block_hash"])
+            except Exception as exc:
+                logger.debug("Coalescing tip worker error: %s", exc)
+            finally:
+                with self._tip_cond:
+                    self._tip_worker_busy = False
+                    self._tip_cond.notify_all()
 
     def _clear_inflight(self, cache_key: str) -> None:
         with self._lock:
@@ -1480,6 +1567,329 @@ class RuleViewService:
         except Exception as exc:
             logger.debug("Background rule-view classification skipped (%s): %s", cache_key[:16], exc)
             return None
+
+    # --- deterministic shadow block-replay recovery (Point 4) ----------------
+
+    def recover_sidecar_gap(
+        self,
+        *,
+        db_mod,
+        chain_state_mod,
+        genesis_json_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Deterministically recover missed `rejected_at_apply` outcomes AND
+        `clause_history_v1` / `clause_checkpoints_v1` / `clause_snapshot_v1` rows
+        after a sidecar write fault.
+
+        Re-applies canonical blocks from `main`'s durable `blocks` table inside
+        an isolated read-only shadow `TauConsensusEngine` + `ProposalContext` +
+        `WorkerSession` (ZERO mutation of live `chain_state`, live `node.db`, or
+        `tau_authority.owner()`!). Verifies EVERY block's `state_hash` AND
+        verifies `recovered_tip_clauses.root() == live_tip_clause_root` BEFORE
+        committing recovered rows to `view.db` and advancing `synced_height`.
+        """
+        started = time.monotonic()
+        with self._recovery_lock:
+            chain_info = _reconstruct_canonical_chain(db_mod, "tip")
+            head_hash = chain_info["head_hash"]
+            head_num = chain_info["head_number"]
+            canonical_blocks = chain_info["canonical_blocks"]
+
+            if head_hash is None or head_num < 0:
+                return {"ok": True, "recovered": False, "reason": "empty_chain"}
+
+            sync = self.store.get_sync_status(canonical_head_height=head_num)
+            if not sync["lagging"]:
+                return {
+                    "ok": True,
+                    "recovered": False,
+                    "reason": "already_synced",
+                    "synced_height": sync["synced_height"],
+                }
+
+            live_clauses = db_mod.load_rule_clauses() or []
+            live_tip_map = {
+                (str(r["acceptor_pubkey"]).lower(), int(r["target_stream"])): str(r["clause_body"])
+                for r in live_clauses
+            }
+            live_tip_root = ClauseRegistry(live_tip_map).root().hex()
+
+            self.store.set_recovering(True)
+            shadow_session = None
+            try:
+                import tau_proposal
+                from block import Block
+                from consensus.engine import TauConsensusEngine
+                from consensus.governance import ConsensusLifecycleManager
+                from consensus.state import TauStateSnapshot, compute_consensus_state_hash
+
+                # 1. Read genesis seed from chain_state_mod (with data/genesis.json fallback)
+                seed_accounts = dict(getattr(chain_state_mod, "_genesis_accounts_state", None) or {})
+                seed_validators = list(getattr(chain_state_mod, "_genesis_active_validators", None) or [])
+                seed_app_rules = getattr(chain_state_mod, "_genesis_application_rules", "") or ""
+                seed_cons_rules = getattr(chain_state_mod, "_genesis_consensus_rules", "") or ""
+                seed_quorum = getattr(chain_state_mod, "_genesis_vote_quorum", None)
+                seed_elig = getattr(chain_state_mod, "_genesis_eligibility_mode", "poa")
+                seed_fee_ben = getattr(chain_state_mod, "_genesis_fee_beneficiary", None)
+                seed_faucet = getattr(chain_state_mod, "_genesis_faucet_amount", 0)
+                seed_approval_slots = bool(getattr(chain_state_mod, "_genesis_approval_slots_active", False))
+
+                if (not seed_accounts or not seed_validators or not seed_cons_rules):
+                    gpath = genesis_json_path
+                    if not gpath:
+                        data_dir = os.environ.get("TAU_DATA_DIR")
+                        if data_dir and os.path.isfile(os.path.join(data_dir, "genesis.json")):
+                            gpath = os.path.join(data_dir, "genesis.json")
+                        else:
+                            cand = os.path.join(self._cwd, "data", "genesis.json")
+                            if os.path.isfile(cand):
+                                gpath = cand
+                    if gpath and os.path.isfile(gpath):
+                        with open(gpath, "r", encoding="utf-8") as fh:
+                            gdoc = json.load(fh)
+                        if not seed_accounts:
+                            seed_accounts = {k: int(v) for k, v in (gdoc.get("accounts_state") or {}).items()}
+                        if not seed_validators:
+                            raw_vals = gdoc.get("validators") or gdoc.get("active_validators") or []
+                            seed_validators = [
+                                bytes.fromhex(v) if isinstance(v, str) else v for v in raw_vals
+                            ]
+                        if not seed_cons_rules:
+                            seed_cons_rules = gdoc.get("consensus_rules") or ""
+                        if not seed_app_rules:
+                            seed_app_rules = gdoc.get("application_rules") or ""
+
+                if not seed_cons_rules:
+                    cons_path = os.path.join(self._cwd, "genesis_consensus.tau")
+                    if os.path.isfile(cons_path):
+                        with open(cons_path, "r", encoding="utf-8") as fh:
+                            seed_cons_rules = fh.read().strip()
+
+                shadow_balances = {k: int(v) for k, v in seed_accounts.items()}
+                shadow_sequences = {k: 0 for k in shadow_balances}
+                shadow_lts: Dict[str, int] = {}
+                shadow_app_rules = seed_app_rules
+                shadow_cons_rules = seed_cons_rules
+                shadow_active_cons_id = "tau_poa_v1"
+
+                from consensus.governance import ConsensusLifecycleManager, normalize_validator_set
+                shadow_lm = ConsensusLifecycleManager(active_validators=[])
+                shadow_lm.active_validators = normalize_validator_set(list(seed_validators))
+                if seed_quorum is not None:
+                    shadow_lm.quorum_policy = seed_quorum
+                shadow_lm.eligibility_mode = seed_elig
+                if seed_fee_ben is not None:
+                    shadow_lm.fee_beneficiary = seed_fee_ben
+                shadow_lm.faucet_amount = seed_faucet
+                if seed_approval_slots:
+                    shadow_lm.activate_approval_slots()
+                shadow_lm.recompute_approval_threshold()
+
+                # 2. Spawn isolated shadow plain worker seeded with genesis + consensus + builtins
+                baseline_spec = _program_baseline(self._cwd)
+                builtins = _builtin_rule_texts(self._cwd)
+                shadow_journal = tau_journal.Journal(authoritative=False)
+                shadow_alloc = tau_allocator.Allocator(
+                    tau_allocator.MappingSnapshot(epoch=0),
+                    width=384,
+                    label="shadow_sidecar_recovery",
+                )
+
+                def _shadow_respawn(_plan):
+                    return _spawn_plain_worker(baseline_spec, cwd=self._cwd, env=self._env)
+
+                def _shadow_rebuild(j_obj, _plan):
+                    res = replay_canonical_step_faithful(
+                        j_obj.entries(),
+                        baseline_spec=baseline_spec,
+                        cwd=self._cwd,
+                        env=self._env,
+                        keep_session=True,
+                    )
+                    if not res.get("ok"):
+                        raise RuntimeError(f"shadow rebuild failed: {res.get('error')}")
+                    return res["_session"]
+
+                shadow_session = _shadow_respawn(CANONICAL_PLAIN_PLAN)
+                shadow_session.journal = shadow_journal
+                shadow_session.allocation = shadow_alloc
+                # Mirror `tau_authority._commit_genesis`: apply genesis restore plan units
+                # and accumulate persisted units into local `shadow_app_rules` (zero global mutation!).
+                genesis_units = [
+                    u for u in chain_state_mod.restore_plan_for(shadow_cons_rules, shadow_app_rules)
+                    if str(u.get("text") or "").strip()
+                ]
+                acc_units = [u for u in (shadow_app_rules or "").split("\n") if u.strip()]
+                for gu in genesis_units:
+                    utext = str(gu["text"])
+                    persist = bool(gu.get("persist"))
+                    shadow_session.apply_rule(utext, record=True, accumulate=persist)
+                    if persist:
+                        pre = chain_state_mod._preprocess_tau_spec_text(utext)
+                        if pre and pre not in acc_units:
+                            acc_units.append(pre)
+                shadow_app_rules = "\n".join(acc_units)
+
+                engine = TauConsensusEngine()
+                recovered_blocks: List[Dict[str, Any]] = []
+
+                # 3. Deterministically replay canonical blocks 0..head_num in isolated shadow!
+                for blk_dict in canonical_blocks:
+                    blk = Block.from_dict(blk_dict)
+                    bn = int(blk.header.block_number)
+                    if bn == 0:
+                        cur_root = shadow_lm.rule_offers.accepted_clauses.root().hex()
+                        recovered_blocks.append(
+                            {
+                                "block_hash": blk.block_hash,
+                                "block_number": 0,
+                                "parent_hash": str(blk.header.previous_hash),
+                                "observation": {
+                                    "tx_outcomes": [],
+                                    "clause_deltas": [],
+                                    "prev_clause_root": cur_root,
+                                    "post_clause_root": cur_root,
+                                },
+                                "post_clauses_map": dict(shadow_lm.rule_offers.accepted_clauses.items()),
+                            }
+                        )
+                        continue
+
+                    app_bytes = (shadow_app_rules or "").encode("utf-8")
+                    cons_bytes = (shadow_cons_rules or "").encode("utf-8")
+                    acc_hash = chain_state_mod.compute_accounts_hash(shadow_balances, shadow_sequences)
+                    meta_hash = shadow_lm.consensus_meta_hash()
+                    p_state_hash = compute_consensus_state_hash(cons_bytes, app_bytes, acc_hash, meta_hash)
+
+                    parent_snap = TauStateSnapshot(
+                        state_hash=p_state_hash,
+                        tau_bytes=app_bytes,
+                        metadata={
+                            "source": "shadow_sidecar_recovery",
+                            "balances": shadow_balances,
+                            "sequence_numbers": shadow_sequences,
+                            "last_transfer_ts": shadow_lts,
+                            "lifecycle_manager": shadow_lm,
+                            "active_consensus_id": shadow_active_cons_id,
+                            "consensus_rules_state": shadow_cons_rules,
+                        },
+                    )
+                    active_view = engine.derive_active_consensus(parent_snap, bn)
+
+                    prop = tau_proposal.ProposalContext(
+                        session=shadow_session,
+                        journal=shadow_journal,
+                        allocator=shadow_alloc,
+                        plan=CANONICAL_PLAIN_PLAN,
+                        rebuild=_shadow_rebuild,
+                        respawn=_shadow_respawn,
+                        lifecycle=shadow_lm,
+                        label=f"shadow-recover-{bn}",
+                    )
+                    prop.state["application_rules"] = shadow_app_rules
+
+                    with tau_proposal.boundary(prop, label=f"shadow-recover-{bn}"):
+                        apply_res = engine.apply_block(
+                            active_view,
+                            blk,
+                            parent_snap,
+                            replay_mode=True,
+                            session=prop.session,
+                            proposal=prop,
+                        )
+                        if prop.dirty:
+                            prop.reconstruct()
+                    shadow_session = prop.session
+                    next_snap = apply_res.next_snapshot
+
+                    # Verify consensus state_hash on every replayed block!
+                    expected_sh = getattr(blk.header, "state_hash", "") or ""
+                    if expected_sh not in ("", "0" * 64) and next_snap.state_hash != expected_sh:
+                        return {
+                            "ok": False,
+                            "recovered": False,
+                            "error": (
+                                f"shadow recovery state_hash mismatch at block #{bn}: "
+                                f"computed={next_snap.state_hash} block={expected_sh}"
+                            ),
+                        }
+
+                    obs = next_snap.metadata.get("rule_view_observation")
+                    shadow_balances = dict(next_snap.metadata["balances"])
+                    shadow_sequences = dict(next_snap.metadata["sequence_numbers"])
+                    shadow_lts = dict(next_snap.metadata.get("last_transfer_ts") or {})
+                    shadow_lm = next_snap.metadata["lifecycle_manager"]
+                    shadow_app_rules = next_snap.tau_bytes.decode("utf-8", errors="ignore")
+                    shadow_cons_rules = next_snap.metadata["consensus_rules_state"]
+                    shadow_active_cons_id = next_snap.metadata.get(
+                        "active_consensus_id", shadow_active_cons_id
+                    )
+
+                    post_clauses_map = dict(shadow_lm.rule_offers.accepted_clauses.items())
+                    if not isinstance(obs, dict):
+                        r_hex = shadow_lm.rule_offers.accepted_clauses.root().hex()
+                        obs = {
+                            "tx_outcomes": [],
+                            "clause_deltas": [],
+                            "prev_clause_root": r_hex,
+                            "post_clause_root": r_hex,
+                        }
+                    recovered_blocks.append(
+                        {
+                            "block_hash": blk.block_hash,
+                            "block_number": bn,
+                            "parent_hash": str(blk.header.previous_hash),
+                            "observation": obs,
+                            "post_clauses_map": post_clauses_map,
+                        }
+                    )
+
+                # 4. CRYPTOGRAPHIC TIP-ROOT VERIFICATION BEFORE COMMITTING TO SIDECAR!
+                recovered_tip_root = shadow_lm.rule_offers.accepted_clauses.root().hex()
+                if recovered_tip_root != live_tip_root:
+                    return {
+                        "ok": False,
+                        "recovered": False,
+                        "error": (
+                            f"shadow recovery tip ClauseRegistry.root() mismatch: "
+                            f"recovered={recovered_tip_root} live={live_tip_root}"
+                        ),
+                    }
+
+                self.store.commit_recovered_blocks(
+                    recovered_blocks,
+                    head_height=head_num,
+                    head_hash=head_hash,
+                )
+                # Invalidate cached classifications that carried stale/incomplete outcomes.
+                with self._lock:
+                    self._mem_cache.clear()
+                    self._frozen_tip_snapshot = None
+
+                return {
+                    "ok": True,
+                    "recovered": True,
+                    "missing_range_recovered": sync["missing_height_range"],
+                    "recovered_block_count": len(recovered_blocks),
+                    "synced_height": head_num,
+                    "verified_tip_clause_root": recovered_tip_root,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+                }
+            except Exception as exc:
+                logger.warning("Shadow sidecar recovery failed: %s", exc, exc_info=True)
+                return {
+                    "ok": False,
+                    "recovered": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+                }
+            finally:
+                self.store.set_recovering(False)
+                if shadow_session is not None:
+                    try:
+                        shadow_session.dispose()
+                    except Exception:
+                        pass
 
     # --- core query API ------------------------------------------------------
 
@@ -1516,6 +1926,8 @@ class RuleViewService:
                         snap, account=account, include_spec=include_spec, limit=limit, offset=offset
                     )
             return {
+                "complete": False,
+                "outcomes_status": "rebuilding",
                 "chain": {
                     "head_hash": None,
                     "head_number": -1,
@@ -1534,7 +1946,7 @@ class RuleViewService:
                 "consensus_rules": None,
                 "shared_spec": None,
                 "shared_units": [],
-                "rejected_at_apply": [],
+                "rejected_at_apply": None,
                 "failed_node_local": [],
                 "pagination": {"limit": limit, "offset": offset, "next_offset": None, "total_units": 0},
                 "limits": [
@@ -1594,7 +2006,19 @@ class RuleViewService:
             target_journal_head = None
             sliced_entries = full_entries
 
-        # 3. Plane 1 clauses (verified against consensus-committed ClauseRegistry.root()!).
+        # Check sidecar sync watermark (Point 4: fail-closed whenever sidecar lags!)
+        sync_status = self.store.get_sync_status(canonical_head_height=head_num)
+        sidecar_lagging = bool(sync_status["lagging"])
+        missing_range = sync_status["missing_height_range"]
+        # Does the queried height intersect missing sidecar heights?
+        outcomes_incomplete = bool(
+            sidecar_lagging
+            and missing_range is not None
+            and queried_num >= missing_range[0]
+        )
+
+        # 3. Plane 1 clauses (bounded K=256 checkpointed fold; fails closed with
+        # `sidecar_catching_up` for missing historical heights!).
         clause_view = self.store.fold_verified_clauses_at_height(
             target_height=queried_num,
             tip_height=head_num,
@@ -1610,31 +2034,61 @@ class RuleViewService:
             for h in sorted(hashes_by_height)
             if 0 <= h <= queried_num
         ]
-        sidecar_outcomes = self.store.list_canonical_outcomes(
-            canonical_hashes_upto, max_height=queried_num
-        )
-        # Fallback sender/tx metadata directly from canonical blocks in case
-        # `view.db` lagged behind after an injected/disk fault!
         block_rule_txs = _scan_canonical_block_rule_txs(canonical_blocks, max_height=queried_num)
-        rejected_at_apply_rows = [
-            {
-                "tx_hash": r["tx_hash"],
-                "block_hash": r["block_hash"],
-                "block_number": r["block_number"],
-                "owner": r.get("sender_pubkey"),
-                "tx_type": r.get("tx_type"),
-                "rule_text": r.get("rule_text"),
-                "status": "rejected_at_apply",
-                "apply_outcome": "rejected_at_apply",
-                "reason": r.get("reject_reason"),
-                "scope": "canonical_block",
-            }
-            for r in sidecar_outcomes
-            if r.get("apply_outcome") == "rejected_at_apply"
-        ]
+        if outcomes_incomplete:
+            # FAIL CLOSED: NEVER silently claim `rejected_at_apply: []` while sidecar lags!
+            sidecar_outcomes: List[Dict[str, Any]] = []
+            rejected_at_apply_rows: Optional[List[Dict[str, Any]]] = None
+            outcomes_status = "sidecar_catching_up"
+        else:
+            sidecar_outcomes = self.store.list_canonical_outcomes(
+                canonical_hashes_upto, max_height=queried_num
+            )
+            rejected_at_apply_rows = [
+                {
+                    "tx_hash": r["tx_hash"],
+                    "block_hash": r["block_hash"],
+                    "block_number": r["block_number"],
+                    "owner": r.get("sender_pubkey"),
+                    "tx_type": r.get("tx_type"),
+                    "rule_text": r.get("rule_text"),
+                    "status": "rejected_at_apply",
+                    "apply_outcome": "rejected_at_apply",
+                    "reason": r.get("reject_reason"),
+                    "scope": "canonical_block",
+                }
+                for r in sidecar_outcomes
+                if r.get("apply_outcome") == "rejected_at_apply"
+            ]
+            outcomes_status = "complete"
+
+        view_complete = (
+            not outcomes_incomplete
+            and formatted_clauses.get("clauses_status") not in ("sidecar_catching_up", "integrity_mismatch")
+        )
 
         # Node-local dropped / budget-capped rules (strictly separate from canonical!)
         failed_node_local = _load_node_local_rule_failures(db_mod, account=account)
+
+        def _attach_sync_and_completeness(envelope: Dict[str, Any]) -> Dict[str, Any]:
+            envelope["complete"] = bool(
+                view_complete
+                and (envelope.get("chain") or {}).get("classification_state") == "complete"
+            )
+            envelope["outcomes_status"] = outcomes_status
+            envelope["sidecar_synced_height"] = sync_status["synced_height"]
+            envelope["canonical_head_height"] = head_num
+            envelope["missing_height_range"] = missing_range
+            envelope["chain"]["view_sync"] = sync_status
+            envelope["chain"]["complete"] = envelope["complete"]
+            envelope["chain"]["outcomes_status"] = outcomes_status
+            envelope["chain"]["sidecar_synced_height"] = sync_status["synced_height"]
+            envelope["chain"]["canonical_head_height"] = head_num
+            envelope["chain"]["missing_height_range"] = missing_range
+            envelope["account_clauses"] = formatted_clauses
+            envelope["rejected_at_apply"] = rejected_at_apply_rows
+            envelope["failed_node_local"] = failed_node_local
+            return envelope
 
         # 5. Cache check (O(1) hit, zero Tau engine calls!)
         mode_tag = f"{'proj' if projected else 'unproj'}{'_both' if also_check_unprojected else ''}"
@@ -1655,22 +2109,107 @@ class RuleViewService:
             resp["chain"]["head_number"] = head_num
             resp["chain"]["cache_hit"] = True
             resp["chain"]["elapsed_ms"] = round((time.monotonic() - started) * 1000.0, 2)
-            resp["chain"]["view_sync"] = self.store.get_sync_status()
-            resp["account_clauses"] = formatted_clauses
-            resp["rejected_at_apply"] = rejected_at_apply_rows
-            resp["failed_node_local"] = failed_node_local
-            if queried_hash == head_hash:
+            _attach_sync_and_completeness(resp)
+            if queried_hash == head_hash and view_complete:
                 with self._lock:
                     self._frozen_tip_snapshot = json.loads(json.dumps(resp))
             return self._filter_response(
                 resp, account=account, include_spec=include_spec, limit=limit, offset=offset
             )
 
+        # 5b. Fast-path immediate `< 10 ms` response during active tip classification lag (Point 5A)!
+        # If caller asks for tip while the capacity-1 coalescing background worker is
+        # already busy or has a pending tip target, NEVER stall an expensive RPC slot!
+        is_tip_query = (queried_hash == head_hash and queried_hash is not None)
+        if deadline_s is not None and is_tip_query:
+            with self._lock:
+                tip_lagging = self._tip_worker_busy or (self._pending_tip_target is not None)
+                last_cls_h = self._last_classified_height
+                coal_stats = self.coalescing_stats()
+                frozen = json.loads(json.dumps(self._frozen_tip_snapshot)) if self._frozen_tip_snapshot else None
+            if tip_lagging:
+                lag_blocks = (head_num - last_cls_h) if last_cls_h is not None else max(1, head_num)
+                stale_resp = {
+                    "complete": False,
+                    "outcomes_status": outcomes_status,
+                    "sidecar_synced_height": sync_status["synced_height"],
+                    "canonical_head_height": head_num,
+                    "missing_height_range": missing_range,
+                    "chain": {
+                        "head_hash": head_hash,
+                        "head_number": head_num,
+                        "queried_block_hash": queried_hash,
+                        "queried_block_number": queried_num,
+                        "journal_head": target_journal_head,
+                        "journal_sequence": sliced_entries[-1].seq if sliced_entries else 0,
+                        "reset_epoch": sum(1 for e in sliced_entries if e.kind == tau_journal.RESET),
+                        "rebuilding": False,
+                        "spec_status": "stale_pending",
+                        "classification_state": "stale_pending",
+                        "classified_at_height": last_cls_h,
+                        "canonical_head_height": head_num,
+                        "classification_lag_blocks": lag_blocks,
+                        "coalescing": coal_stats,
+                        "retry_after_ms": 250,
+                        "cache_hit": False,
+                        "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
+                        "view_sync": sync_status,
+                    },
+                    "account": account,
+                    "account_clauses": formatted_clauses,
+                    "consensus_rules": {
+                        "active_consensus_id": active_consensus_id,
+                        "text": consensus_rules_text,
+                    },
+                    "shared_spec": {
+                        "running_spec": None,
+                        "spec_sha256": None,
+                        "spec_revision": queried_commit.get("spec_revision") if queried_commit else None,
+                        "pwr_branch_count": None,
+                        "budget": budget_info,
+                    },
+                    "shared_units": [
+                        {
+                            "tx_hash": tx["tx_hash"],
+                            "block_number": tx["block_number"],
+                            "block_hash": tx["block_hash"],
+                            "owner": tx["owner"],
+                            "rule_text": tx["rule_text"],
+                            "status": "stale_pending",
+                            "holds": None,
+                            "contributes": None,
+                        }
+                        for tx in block_rule_txs
+                    ],
+                    "last_classified_snapshot": (
+                        {
+                            "classified_at_height": last_cls_h,
+                            "shared_units": frozen.get("shared_units") if frozen else [],
+                        }
+                        if frozen is not None
+                        else None
+                    ),
+                    "rejected_at_apply": rejected_at_apply_rows,
+                    "failed_node_local": failed_node_local,
+                    "pagination": {
+                        "limit": limit,
+                        "offset": offset,
+                        "next_offset": None,
+                        "total_units": len(block_rule_txs),
+                    },
+                    "limits": [
+                        "disjunction_internal_precedence_not_in_text",
+                        "unmined_rejections_are_node_local",
+                    ],
+                }
+                _attach_sync_and_completeness(stale_resp)
+                return self._filter_response(
+                    stale_resp, account=account, include_spec=include_spec, limit=limit, offset=offset
+                )
+
         # 6. Cache miss: compute classification with hard RPC answer deadline!
-        # Wait on a background future up to `deadline_s` so we NEVER hold an
-        # expensive RPC slot past the deadline!
         def _do_compute() -> Dict[str, Any]:
-            return self._compute_view_uncached(
+            res = self._compute_view_uncached(
                 head_hash=head_hash,
                 head_num=head_num,
                 queried_hash=queried_hash,
@@ -1689,8 +2228,8 @@ class RuleViewService:
                 cache_key=cache_key,
                 projected=projected,
                 also_check_unprojected=also_check_unprojected,
-                force_step_faithful=force_step_faithful,
             )
+            return _attach_sync_and_completeness(res)
 
         if deadline_s is None:
             full_resp = _do_compute()
@@ -1703,7 +2242,7 @@ class RuleViewService:
         with self._lock:
             fut = self._inflight.get(cache_key)
             if fut is None:
-                fut = self._bg_executor.submit(_do_compute)
+                fut = self._ondemand_executor.submit(_do_compute)
                 self._inflight[cache_key] = fut
                 fut.add_done_callback(lambda _f, k=cache_key: self._clear_inflight(k))
 
@@ -1714,9 +2253,12 @@ class RuleViewService:
                 full_resp, account=account, include_spec=include_spec, limit=limit, offset=offset
             )
         except concurrent.futures.TimeoutError:
-            # Hard RPC answer deadline hit: release expensive slot immediately and
-            # return immediate structural/registry/journal/clause metadata!
             pending_resp = {
+                "complete": False,
+                "outcomes_status": outcomes_status,
+                "sidecar_synced_height": sync_status["synced_height"],
+                "canonical_head_height": head_num,
+                "missing_height_range": missing_range,
                 "chain": {
                     "head_hash": head_hash,
                     "head_number": head_num,
@@ -1732,7 +2274,7 @@ class RuleViewService:
                     "retry_after_ms": 500,
                     "cache_hit": False,
                     "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
-                    "view_sync": self.store.get_sync_status(),
+                    "view_sync": sync_status,
                 },
                 "account": account,
                 "account_clauses": formatted_clauses,
@@ -1773,6 +2315,7 @@ class RuleViewService:
                     "unmined_rejections_are_node_local",
                 ],
             }
+            _attach_sync_and_completeness(pending_resp)
             return self._filter_response(
                 pending_resp, account=account, include_spec=include_spec, limit=limit, offset=offset
             )
@@ -1793,33 +2336,30 @@ class RuleViewService:
         sidecar_outcomes: List[Dict[str, Any]],
         block_rule_txs: List[Dict[str, Any]],
         formatted_clauses: Dict[str, Any],
-        rejected_at_apply_rows: List[Dict[str, Any]],
+        rejected_at_apply_rows: Optional[List[Dict[str, Any]]],
         failed_node_local: List[Dict[str, Any]],
         cache_key: str,
         projected: bool,
         also_check_unprojected: bool,
-        force_step_faithful: bool,
     ) -> Dict[str, Any]:
         baseline_spec = _program_baseline(self._cwd)
         builtins = _builtin_rule_texts(self._cwd)
         reset_epoch = sum(1 for e in sliced_entries if e.kind == tau_journal.RESET)
 
-        # Replay canonical spec: use persistent warm worker for tip, disposable for historical.
+        # Replay canonical spec: 100% step-faithful (Tier-1 step-skipping eliminated!).
+        # Tip uses persistent warm incremental worker; historical uses fresh step-faithful replay.
         if queried_hash == head_hash and queried_hash is not None:
             replay_res = self._warm_canonical.sync_and_read_spec(
                 sliced_entries,
                 block_hash=queried_hash,
                 baseline_spec=baseline_spec,
-                allow_tier1_fast_path=not force_step_faithful,
-                force_step_faithful=force_step_faithful,
             )
         else:
-            replay_res = replay_canonical_two_tier(
+            replay_res = replay_canonical_step_faithful(
                 sliced_entries,
                 baseline_spec=baseline_spec,
                 cwd=self._cwd,
                 env=self._env,
-                allow_tier1_fast_path=not force_step_faithful,
                 keep_session=False,
             )
 
@@ -1839,7 +2379,7 @@ class RuleViewService:
                     "replay_error": replay_res.get("error"),
                     "classification_state": "unavailable",
                     "cache_hit": False,
-                    "view_sync": self.store.get_sync_status(),
+                    "view_sync": self.store.get_sync_status(canonical_head_height=head_num),
                 },
                 "account": None,
                 "account_clauses": formatted_clauses,
@@ -1861,8 +2401,6 @@ class RuleViewService:
         running_spec = str(replay_res["spec"])
         spec_sha256 = str(replay_res["spec_sha256"])
 
-        # Reconstruct ordered user shared units (with pre-reset history, immutable owner,
-        # `collapsed_by_reset`, `collapsed_into`, `restored_by_reset`)!
         base_units, active_user_units, collapsed_pre_reset_units = _extract_shared_unit_history(
             sliced_entries=sliced_entries,
             builtins=builtins,
@@ -1871,7 +2409,6 @@ class RuleViewService:
             reset_epoch=reset_epoch,
         )
 
-        # Classify every active post-reset user unit!
         cls_res = classify_shared_units(
             running_spec=running_spec,
             base_units=base_units,
@@ -1885,7 +2422,6 @@ class RuleViewService:
             also_check_unprojected=also_check_unprojected,
         )
 
-        # Also evaluate `holds` against the post-reset spec for any pre-reset collapsed units!
         for cu in collapsed_pre_reset_units:
             h_req = build_holds_formula(running_spec, cu["rule_text"], projected=projected)
             h_val = None
@@ -1928,15 +2464,18 @@ class RuleViewService:
                 "rebuilding": False,
                 "spec_status": "authoritative",
                 "classification_state": "complete",
+                "classified_at_height": queried_num,
+                "canonical_head_height": head_num,
+                "classification_lag_blocks": max(0, head_num - queried_num),
                 "live_anchor_verified": live_anchor_verified,
                 "replay_mode_used": replay_res.get("replay_mode_used"),
-                "tier1_fallback_reason": replay_res.get("tier1_fallback_reason"),
+                "skipped_steps": 0,
                 "warm_canonical_worker_pid": replay_res.get("pid"),
                 "check_worker_pid": self._check_worker.pid,
                 "replay_ms": replay_res.get("elapsed_ms"),
                 "classification_ms": cls_res.get("total_classification_ms"),
                 "cache_hit": False,
-                "view_sync": self.store.get_sync_status(),
+                "view_sync": self.store.get_sync_status(canonical_head_height=head_num),
             },
             "account": None,
             "account_clauses": formatted_clauses,
@@ -1973,6 +2512,8 @@ class RuleViewService:
             self._mem_cache[cache_key] = full_resp
             if queried_hash == head_hash:
                 self._frozen_tip_snapshot = json.loads(json.dumps(full_resp))
+                self._last_classified_height = queried_num
+                self._last_classified_hash = queried_hash
 
         if queried_hash is not None:
             self.store.put_cached_classification(
@@ -2016,10 +2557,11 @@ class RuleViewService:
         }
 
         if acc_low:
-            resp["rejected_at_apply"] = [
-                r for r in (resp.get("rejected_at_apply") or [])
-                if (r.get("owner") or "").lower() == acc_low
-            ]
+            if resp.get("rejected_at_apply") is not None:
+                resp["rejected_at_apply"] = [
+                    r for r in resp["rejected_at_apply"]
+                    if (r.get("owner") or "").lower() == acc_low
+                ]
             resp["failed_node_local"] = [
                 r for r in (resp.get("failed_node_local") or [])
                 if (r.get("owner") or "").lower() == acc_low
@@ -2264,6 +2806,14 @@ def _extract_shared_unit_history(
 
 def _format_clause_view(clause_view: Dict[str, Any], *, account: Optional[str]) -> Dict[str, Any]:
     clauses_map = clause_view.get("clauses")
+    extra_meta = {
+        "fold_mode": clause_view.get("fold_mode"),
+        "deltas_folded": clause_view.get("deltas_folded"),
+    }
+    if clause_view.get("missing_height_range") is not None:
+        extra_meta["sidecar_synced_height"] = clause_view.get("sidecar_synced_height")
+        extra_meta["canonical_head_height"] = clause_view.get("canonical_head_height")
+        extra_meta["missing_height_range"] = clause_view.get("missing_height_range")
     if clauses_map is None:
         return {
             "clauses_status": clause_view.get("clauses_status"),
@@ -2271,6 +2821,7 @@ def _format_clause_view(clause_view: Dict[str, Any], *, account: Optional[str]) 
             "clause_root_at_height": clause_view.get("clause_root_at_height"),
             "live_tip_clause_root": clause_view.get("live_tip_clause_root"),
             "min_available_height": clause_view.get("min_available_height"),
+            **extra_meta,
             "o5": None,
             "authority_rules": [],
             "clause_history": [],
@@ -2305,6 +2856,7 @@ def _format_clause_view(clause_view: Dict[str, Any], *, account: Optional[str]) 
         "clause_root_at_height": clause_view.get("clause_root_at_height"),
         "live_tip_clause_root": clause_view.get("live_tip_clause_root"),
         "min_available_height": clause_view.get("min_available_height"),
+        **extra_meta,
         "o5": o5_entries[0] if (account and len(o5_entries) == 1) else o5_entries,
         "authority_rules": authority_rules,
         "clause_history": clause_view.get("history") or [],

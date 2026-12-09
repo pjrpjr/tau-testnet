@@ -781,74 +781,24 @@ def run_exp2_replay_and_steps() -> Dict[str, Any]:
         finally:
             sess.dispose()
 
-        t1 = tau_rule_view.replay_canonical_two_tier(
-            entries, baseline_spec=baseline, cwd=REPO, allow_tier1_fast_path=True, keep_session=False
+        t2 = tau_rule_view.replay_canonical_step_faithful(
+            entries, baseline_spec=baseline, cwd=REPO, keep_session=False
         )
-        t2 = tau_rule_view.replay_canonical_two_tier(
-            entries, baseline_spec=baseline, cwd=REPO, allow_tier1_fast_path=False, keep_session=False
-        )
-        assert t1["ok"] and t2["ok"]
-        assert t1["spec_sha256"] == t2["spec_sha256"]
+        assert t2["ok"]
+        assert t2["skipped_steps"] == 0
         row = {
             "interleaved_steps": n_steps,
-            "tier1_mode": t1["replay_mode_used"],
-            "tier1_ms": t1["elapsed_ms"],
-            "tier2_mode": t2["replay_mode_used"],
-            "tier2_ms": t2["elapsed_ms"],
-            "spec_sha256_equal": t1["spec_sha256"] == t2["spec_sha256"],
+            "mode": t2["replay_mode_used"],
+            "elapsed_ms": t2["elapsed_ms"],
+            "replayed_steps": t2["replayed_steps"],
+            "skipped_steps": t2["skipped_steps"],
         }
         scaling.append(row)
-        _say(f"  [PASS] N={n_steps:3d} steps: Tier1={t1['elapsed_ms']:7.1f} ms ({t1['replay_mode_used']}), "
-             f"Tier2={t2['elapsed_ms']:7.1f} ms ({t2['replay_mode_used']}), sha_eq={row['spec_sha256_equal']}")
+        _say(f"  [PASS] N={n_steps:3d} steps: Step-faithful={t2['elapsed_ms']:7.1f} ms ({t2['replay_mode_used']}, skipped=0)")
 
-    # Simulate the 1-of-14 Tier 1 fingerprint mismatch (step-dependent revision pick) by monkeypatching
-    # `_apply_and_verify_entry` to raise DivergenceError ONLY on Tier 1 (`include_steps=False`) once,
-    # proving Tier 1 catches it and AUTOMATICALLY falls back to Tier 2 step-faithful replay instead
-    # of withholding `running_spec`!
-    orig_apply = tau_rule_view._apply_and_verify_entry
-    tier1_triggered = {"fired": False}
-
-    def _inject_step_dependent_div(session, entry):
-        # Trigger divergence on the 3rd user rule ONLY when steps were skipped (time_point smaller than entry.seq)
-        if (
-            not tier1_triggered["fired"]
-            and entry.kind == tau_journal.REVISION
-            and entry.rule_text == rules[-1]
-            and (session._spec.state().get("time_point") or 0) < entry.seq
-        ):
-            tier1_triggered["fired"] = True
-            raise tau_journal.DivergenceError(
-                f"entry {entry.seq} output pick diverged when preceding STEP entries were omitted"
-            )
-        return orig_apply(session, entry)
-
-    tau_rule_view._apply_and_verify_entry = _inject_step_dependent_div
-    try:
-        fb = tau_rule_view.replay_canonical_two_tier(
-            sample_entries_with_steps,
-            baseline_spec=baseline,
-            cwd=REPO,
-            allow_tier1_fast_path=True,
-            keep_session=False,
-        )
-    finally:
-        tau_rule_view._apply_and_verify_entry = orig_apply
-
-    assert tier1_triggered["fired"] is True
-    assert fb["ok"] is True
-    assert fb["replay_mode_used"] == "tier2_step_faithful_fallback"
-    assert fb["tier1_fallback_reason"] is not None
-    _say(f"  [PASS] Tier 1 mismatch -> automatic Tier 2 fallback succeeded: mode={fb['replay_mode_used']} "
-         f"({fb['elapsed_ms']} ms), zero withholding!")
     return {
         "step_scaling": scaling,
-        "tier1_mismatch_fallback": {
-            "ok": fb["ok"],
-            "replay_mode_used": fb["replay_mode_used"],
-            "tier1_fallback_reason": fb["tier1_fallback_reason"],
-            "spec_sha256": fb["spec_sha256"],
-            "elapsed_ms": fb["elapsed_ms"],
-        },
+        "tier1_step_skipping_eliminated": True,
     }
 
 

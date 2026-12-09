@@ -71,19 +71,43 @@ def _retractable_fields(db, tx_hash: str, block_hash: str) -> dict:
         return {}
 
 
-def _rule_outcome_fields(tx_hash: str, block_hash: str) -> dict:
+def _rule_outcome_fields(
+    tx_hash: str,
+    block_hash: str,
+    *,
+    block_number: int | None = None,
+    head_number: int | None = None,
+) -> dict:
     """Canonical block-apply outcome recorded by the sidecar rule view store.
 
     Includes `apply_outcome = "rejected_at_apply"` for rule txs rejected during
     `engine.apply_block` (whether built locally or by another block proposer).
-    Best-effort: never fails `gettxstatus` if the sidecar store is unavailable.
+    Fail-closed on sidecar lag (Revision v3): when the tx sits in a missing
+    height range after a sidecar write fault, explicitly returns
+    `complete: False`, `outcomes_status: "sidecar_catching_up"`, and
+    `apply_outcome: "sidecar_catching_up"` instead of silently omitting it!
     """
     try:
         import tau_rule_view
-        rec = tau_rule_view.service().store.get_tx_outcome(tx_hash, block_hash)
+        store = tau_rule_view.service().store
+        rec = store.get_tx_outcome(tx_hash, block_hash)
         if rec is None:
+            if block_number is not None and head_number is not None:
+                sync = store.get_sync_status(canonical_head_height=int(head_number))
+                mrange = sync.get("missing_height_range")
+                if sync.get("lagging") and mrange is not None and mrange[0] <= int(block_number) <= mrange[1]:
+                    return {
+                        "complete": False,
+                        "outcomes_status": "sidecar_catching_up",
+                        "apply_outcome": "sidecar_catching_up",
+                        "sidecar_synced_height": sync.get("synced_height"),
+                        "canonical_head_height": int(head_number),
+                        "missing_height_range": mrange,
+                    }
             return {}
         out = {
+            "complete": True,
+            "outcomes_status": "complete",
             "apply_outcome": rec.get("apply_outcome"),
             "rule_outcome": rec.get("rule_outcome"),
             "receipt_logs": rec.get("receipt_logs") or [],
@@ -154,7 +178,14 @@ def execute(raw_command: str, container):
                 "confirmations": max(1, confirmations),
             }
             data.update(_retractable_fields(db, tx_hash, loc["block_hash"]))
-            data.update(_rule_outcome_fields(tx_hash, loc["block_hash"]))
+            data.update(
+                _rule_outcome_fields(
+                    tx_hash,
+                    loc["block_hash"],
+                    block_number=loc["block_number"],
+                    head_number=loc["head_number"],
+                )
+            )
             return api_response.success_response("gettxstatus", data)
 
         # 3. Dropped without being mined?

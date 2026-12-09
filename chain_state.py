@@ -1539,7 +1539,6 @@ def _replay_chain(start_block, path_hashes):
                                       reason="state_hash invariant mismatch")
 
             _record_retractable_events(block, next_snapshot)
-            _record_rule_view_observation(block, next_snapshot, is_rebuild=True)
 
             if _enabled:
                 # The block's evaluator history becomes durable exactly as a live
@@ -1608,6 +1607,8 @@ def _replay_chain(start_block, path_hashes):
 
             if _enabled:
                 _sync_inprocess_consensus(_prepared)
+
+            _record_rule_view_observation(block, next_snapshot, is_rebuild=True)
 
             total_transactions_processed += len(apply_result.accepted_tx_ids)
             
