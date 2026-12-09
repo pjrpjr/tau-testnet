@@ -907,6 +907,17 @@ def cmd_rule_list(args: argparse.Namespace) -> int:
     return _simple_query(args, f"getruleoffers {address} {role}")
 
 
+def cmd_rule_active(args: argparse.Namespace) -> int:
+    account = args.account or "all"
+    block_sel = args.block or "tip"
+    spec_flag = "spec" if getattr(args, "include_spec", False) else "nospec"
+    limit = int(getattr(args, "limit", 50))
+    offset = int(getattr(args, "offset", 0))
+    return _simple_query(
+        args, f"getactiverules {account} {block_sel} {spec_flag} {limit} {offset}"
+    )
+
+
 def cmd_rule_show(args: argparse.Namespace) -> int:
     return _simple_query(args, f"getruleoffer {args.offer_id}")
 
@@ -2821,6 +2832,33 @@ def _add_rule_subparsers(sub) -> None:
     p_oid.add_argument("--expire-at-height", type=int, required=True,
                        help="Absolute height at which the offer expires")
     p_oid.set_defaults(func=cmd_rule_offer_id)
+
+    # --- active ---
+    p_active = rsub.add_parser(
+        "active",
+        parents=common,
+        help="Show the authoritative active rules view (clauses, shared rules, consensus)",
+    )
+    p_active.add_argument(
+        "account",
+        nargs="?",
+        default="all",
+        help="Account pubkey (96 hex) or 'all' (default: all)",
+    )
+    p_active.add_argument(
+        "--block",
+        default="tip",
+        help="Block selector: tip, height, or 64-hex canonical block hash (default: tip)",
+    )
+    p_active.add_argument(
+        "--spec",
+        dest="include_spec",
+        action="store_true",
+        help="Include full canonical running_spec text",
+    )
+    p_active.add_argument("--limit", type=int, default=50, help="Page size 1..200 (default: 50)")
+    p_active.add_argument("--offset", type=int, default=0, help="Pagination offset (default: 0)")
+    p_active.set_defaults(func=cmd_rule_active)
 
 
 def _add_gov_subparsers(sub) -> None:

@@ -346,6 +346,15 @@ class WorkerSession(EvaluatorSession):
         self.journal = tau_journal.Journal(authoritative=False)
         return self
 
+    @property
+    def pid(self) -> int | None:
+        return getattr(self._spec, "pid", None)
+
+    def current_spec(self, *, timeout=None) -> dict:
+        if timeout is None:
+            return self._spec.spec()
+        return self._spec.spec(timeout=timeout)
+
     def dispose(self):
         try:
             self._spec.kill()

@@ -267,6 +267,24 @@ class _Session:
                 "capture_complete": cap.complete,
                 **self.observe()}
 
+    def spec(self) -> dict:
+        """Read-only snapshot of the native interpreter's current printed spec.
+
+        Advances neither `time_point` nor `spec_revision` nor `state_revision`.
+        """
+        if self.itp is None:
+            return {"ok": False, "phase": "session", "error": "session unusable"}
+        with _Capture() as cap:
+            spec_text = self.itp.current_spec()
+        return {
+            "ok": True,
+            "spec": spec_text,
+            "diagnostics": cap.text,
+            "capture_complete": cap.complete,
+            "pid": os.getpid(),
+            **self.observe(),
+        }
+
 
 def main(argv=None) -> int:
     fd = int(os.environ.get("TAU_WORKER_RESULT_FD", RESULT_FD))
@@ -304,7 +322,12 @@ def main(argv=None) -> int:
                 else:
                     body = session.step(req.get("inputs") or {})
             elif op == "state":
-                body = {"ok": True, **session.observe()}
+                body = {"ok": True, "pid": os.getpid(), **session.observe()}
+            elif op == "spec":
+                if not session.healthy or session.itp is None:
+                    body = {"ok": False, "phase": "session", "error": "session unusable"}
+                else:
+                    body = session.spec()
             elif op == "close":
                 _write_frame(fd, {"ok": True, "request_id": rid, "closing": True})
                 return 0

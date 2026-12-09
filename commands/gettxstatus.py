@@ -71,6 +71,37 @@ def _retractable_fields(db, tx_hash: str, block_hash: str) -> dict:
         return {}
 
 
+def _rule_outcome_fields(tx_hash: str, block_hash: str) -> dict:
+    """Canonical block-apply outcome recorded by the sidecar rule view store.
+
+    Includes `apply_outcome = "rejected_at_apply"` for rule txs rejected during
+    `engine.apply_block` (whether built locally or by another block proposer).
+    Best-effort: never fails `gettxstatus` if the sidecar store is unavailable.
+    """
+    try:
+        import tau_rule_view
+        rec = tau_rule_view.service().store.get_tx_outcome(tx_hash, block_hash)
+        if rec is None:
+            return {}
+        out = {
+            "apply_outcome": rec.get("apply_outcome"),
+            "rule_outcome": rec.get("rule_outcome"),
+            "receipt_logs": rec.get("receipt_logs") or [],
+        }
+        if rec.get("reject_reason"):
+            out["reject_reason"] = rec["reject_reason"]
+        if rec.get("apply_outcome") == "rejected_at_apply":
+            out["rule_status_at_tip"] = {
+                "status": "rejected_at_apply",
+                "reason": rec.get("reject_reason"),
+                "scope": "canonical_block",
+            }
+        return out
+    except Exception:
+        logger.debug("Rule outcome lookup unavailable for %s", tx_hash, exc_info=True)
+        return {}
+
+
 def execute(raw_command: str, container):
     parts = raw_command.split()
     if len(parts) != 2:
@@ -123,6 +154,7 @@ def execute(raw_command: str, container):
                 "confirmations": max(1, confirmations),
             }
             data.update(_retractable_fields(db, tx_hash, loc["block_hash"]))
+            data.update(_rule_outcome_fields(tx_hash, loc["block_hash"]))
             return api_response.success_response("gettxstatus", data)
 
         # 3. Dropped without being mined?
@@ -131,12 +163,18 @@ def execute(raw_command: str, container):
             data = {
                 "tx_hash": tx_hash,
                 "status": dropped["reason"],  # expired | evicted | rejected
+                "scope": "node_local_admission",
                 "dropped_at": _iso_from_ms(dropped.get("dropped_at", 0)),
             }
             # Apply-time rejection cause, when the node that mined the block
             # recorded one (e.g. rule_not_applied, width_mismatch).
             if dropped.get("reject_code"):
                 data["reason"] = dropped["reject_code"]
+                code_norm = str(dropped["reject_code"]).strip().lower()
+                if code_norm in ("rule_budget", "shared_rule_budget"):
+                    data["rule_status"] = "dropped_budget_cap"
+                elif dropped["reason"] == "rejected":
+                    data["rule_status"] = "rejected_at_admission"
             if dropped.get("reject_detail"):
                 data["detail"] = dropped["reject_detail"]
             return api_response.success_response("gettxstatus", data)

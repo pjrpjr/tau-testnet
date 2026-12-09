@@ -207,8 +207,15 @@ class SpeculationSession:
     def step(self, inputs: dict, *, timeout=_SESSION_DEFAULT) -> dict:
         return self._request({"op": "step", "inputs": inputs or {}}, timeout=timeout)
 
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None else None
+
     def state(self, *, timeout=_SESSION_DEFAULT) -> dict:
         return self._request({"op": "state"}, timeout=timeout)
+
+    def spec(self, *, timeout=_SESSION_DEFAULT) -> dict:
+        return self._request({"op": "spec"}, timeout=timeout)
 
     # --- disposal -------------------------------------------------------------
 

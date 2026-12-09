@@ -1127,6 +1127,29 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                            for a in (set(t_bals) | set(t_seqs))),
                 )
 
+        # Post-verdict, post-state-hash sidecar observation (best-effort only;
+        # wrapped so a fault here can NEVER alter a verdict or fail a block).
+        rule_view_observation = None
+        try:
+            import tau_rule_view
+            rule_view_observation = tau_rule_view.extract_block_observation(
+                block=block,
+                outcomes=outcomes,
+                parent_clauses=getattr(
+                    getattr(parent_lm, "rule_offers", None), "accepted_clauses", None
+                ),
+                next_clauses=getattr(
+                    getattr(lm, "rule_offers", None), "accepted_clauses", None
+                ),
+                newly_active=newly_active,
+            )
+        except Exception as _obs_exc:
+            logger.warning(
+                "Rule-view observation skipped at block #%s (consensus unaffected): %s",
+                block.header.block_number,
+                _obs_exc,
+            )
+
         # 4. Construct Next Snapshot
         next_snapshot = TauStateSnapshot(
             state_hash=state_hash,
@@ -1140,6 +1163,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                 "consensus_rules_state": next_cons_rules,
                 "active_consensus_id": next_active_consensus_id,
                 "retractable_events": retractable_events,
+                "rule_view_observation": rule_view_observation,
             }
         )
         

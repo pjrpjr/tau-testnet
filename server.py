@@ -64,6 +64,7 @@ _EXPENSIVE_REFILL_PER_SEC = 0.5
 # can stall mining and admission.
 _EXPENSIVE_COMMANDS = frozenset({
     "checktx",
+    "getactiverules",
     "getapprovalpreview",
     "getapprovalslots",
     "getblocks",

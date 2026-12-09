@@ -598,6 +598,36 @@ def _record_retractable_events(block, next_snapshot) -> None:
         logger.exception("could not record retractable events")
 
 
+def _record_rule_view_observation(block, next_snapshot, *, is_rebuild: bool = False) -> None:
+    """Best-effort post-commit write into the fault-isolated sidecar `view.db`.
+
+    Runs strictly AFTER `db.commit_prepared_block` has committed and NEVER raises
+    into consensus paths.
+    """
+    try:
+        import tau_rule_view
+        tau_rule_view.service().on_block_committed(
+            block=block,
+            next_snapshot=next_snapshot,
+            is_rebuild=is_rebuild,
+        )
+    except Exception:
+        logger.warning("Rule-view sidecar record fault (consensus unaffected)", exc_info=True)
+
+
+def _notify_rule_view_reorg(old_head_hash, new_head_hash, canonical_path) -> None:
+    """Replace stale warm rule-view workers immediately after a reorg commits."""
+    try:
+        import tau_rule_view
+        tau_rule_view.service().on_reorg(
+            old_head_hash=old_head_hash,
+            new_head_hash=new_head_hash,
+            canonical_hashes=canonical_path,
+        )
+    except Exception:
+        logger.warning("Rule-view reorg worker replacement fault (non-fatal)", exc_info=True)
+
+
 def _shared_rule_budget_state(lm) -> dict:
     return {
         "limits": asdict(lm.shared_rule_limits),
@@ -1210,6 +1240,7 @@ def _process_new_block_locked(block: Block) -> bool:
                 _sweep_error = _publish_block_state(next_snapshot, block)
 
             _record_retractable_events(block, next_snapshot)
+            _record_rule_view_observation(block, next_snapshot, is_rebuild=False)
 
             # Governance activation just changed the active consensus rule: rebuild
             # the live interpreter to that single revision (matching a restart)
@@ -1508,6 +1539,7 @@ def _replay_chain(start_block, path_hashes):
                                       reason="state_hash invariant mismatch")
 
             _record_retractable_events(block, next_snapshot)
+            _record_rule_view_observation(block, next_snapshot, is_rebuild=True)
 
             if _enabled:
                 # The block's evaluator history becomes durable exactly as a live
@@ -3146,6 +3178,8 @@ def reorg_to(new_head_hash: str) -> Optional[bool]:
                 publication.enter_context(admission_window())
         if not committed:
             return False
+
+        _notify_rule_view_reorg(old_head_hash, new_head_hash, new_path)
 
         sweep_error = None
         try:
