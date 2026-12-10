@@ -44,6 +44,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -1170,29 +1171,56 @@ def _reconstruct_canonical_chain(db_mod, target_selector: str = "tip") -> Dict[s
     }
 
 
-def _block_commits_index(db_mod) -> Dict[str, Dict[str, Any]]:
-    """Map `tip` block_hash -> block_commits_v1 row (best effort)."""
-    out: Dict[str, Dict[str, Any]] = {}
-    conn = getattr(db_mod, "_db_conn", None)
-    lock = getattr(db_mod, "_db_lock", None)
-    if conn is None:
-        return out
+def _ro_query_node_db(db_mod, sql: str) -> List[Tuple[Any, ...]]:
+    """Run a read-only SQL query against the node SQLite database without racing
+    with `db._db_conn.close()` across threads. Uses an isolated read-only URI
+    connection whenever `config.STRING_DB_PATH` is a real file, falling back to
+    re-fetching `db_mod._db_conn` strictly INSIDE `db_mod._db_lock`."""
     try:
-        if lock is not None:
-            lock.acquire()
-        rows = conn.execute(
-            "SELECT execution_id, tip, parent, journal_head, allocator_digest, "
-            "plan_id, plan_json, spec_revision, time_point, committed_at "
-            "FROM block_commits_v1 ORDER BY rowid ASC"
-        ).fetchall()
+        import config as _cfg
+        db_path = getattr(_cfg, "STRING_DB_PATH", None)
     except Exception:
-        return out
+        db_path = None
+    if db_path and db_path != ":memory:" and os.path.exists(db_path):
+        ro_conn = None
+        try:
+            ro_conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            return ro_conn.execute(sql).fetchall()
+        except Exception:
+            return []
+        finally:
+            if ro_conn is not None:
+                try:
+                    ro_conn.close()
+                except Exception:
+                    pass
+    lock = getattr(db_mod, "_db_lock", None)
+    if lock is not None:
+        lock.acquire()
+    try:
+        conn = getattr(db_mod, "_db_conn", None)
+        if conn is None:
+            return []
+        return conn.execute(sql).fetchall()
+    except Exception:
+        return []
     finally:
         if lock is not None:
             try:
                 lock.release()
             except Exception:
                 pass
+
+
+def _block_commits_index(db_mod) -> Dict[str, Dict[str, Any]]:
+    """Map `tip` block_hash -> block_commits_v1 row (best effort)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    rows = _ro_query_node_db(
+        db_mod,
+        "SELECT execution_id, tip, parent, journal_head, allocator_digest, "
+        "plan_id, plan_json, spec_revision, time_point, committed_at "
+        "FROM block_commits_v1 ORDER BY rowid ASC",
+    )
     keys = (
         "execution_id",
         "tip",
@@ -2866,25 +2894,11 @@ def _format_clause_view(clause_view: Dict[str, Any], *, account: Optional[str]) 
 def _load_node_local_rule_failures(db_mod, *, account: Optional[str]) -> List[Dict[str, Any]]:
     """Read node-local admission/mempool rejections (`mempool_dropped`).
     Strictly tagged `scope: 'node_local_admission'` and NEVER mixed into canonical state."""
-    conn = getattr(db_mod, "_db_conn", None)
-    lock = getattr(db_mod, "_db_lock", None)
-    if conn is None:
-        return []
-    try:
-        if lock is not None:
-            lock.acquire()
-        rows = conn.execute(
-            "SELECT tx_hash, reason, dropped_at, reject_code, reject_detail "
-            "FROM mempool_dropped ORDER BY dropped_at DESC LIMIT 64"
-        ).fetchall()
-    except Exception:
-        return []
-    finally:
-        if lock is not None:
-            try:
-                lock.release()
-            except Exception:
-                pass
+    rows = _ro_query_node_db(
+        db_mod,
+        "SELECT tx_hash, reason, dropped_at, reject_code, reject_detail "
+        "FROM mempool_dropped ORDER BY dropped_at DESC LIMIT 64",
+    )
     out: List[Dict[str, Any]] = []
     for tx_hash, reason, dropped_at, reject_code, reject_detail in rows:
         code = str(reject_code or "")

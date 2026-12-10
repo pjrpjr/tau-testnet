@@ -378,9 +378,15 @@ def node_state(tmp_path, monkeypatch, fake_engine):
 
     yield fake_engine
 
-    if db._db_conn is not None:
-        db._db_conn.close()
-    db._db_conn = prev_conn
+    try:
+        import tau_rule_view
+        tau_rule_view.reset_service()
+    except Exception:
+        pass
+    with db._db_lock:
+        if db._db_conn is not None:
+            db._db_conn.close()
+        db._db_conn = prev_conn
     config.set_database_path(prev_db_path)
     config.MINER_PRIVKEY = prev_privkey
     (
@@ -398,16 +404,28 @@ def temp_database(tmp_path) -> Iterator[str]:
     db_path = tmp_path / "node.sqlite"
     config.set_database_path(str(db_path))
 
-    if getattr(db, "_db_conn", None) is not None:
-        db._db_conn.close()
-        db._db_conn = None
+    try:
+        import tau_rule_view
+        tau_rule_view.reset_service()
+    except Exception:
+        pass
+    with db._db_lock:
+        if getattr(db, "_db_conn", None) is not None:
+            db._db_conn.close()
+            db._db_conn = None
 
     db.init_db()
     yield str(db_path)
 
-    if getattr(db, "_db_conn", None) is not None:
-        db._db_conn.close()
-        db._db_conn = None
+    try:
+        import tau_rule_view
+        tau_rule_view.reset_service()
+    except Exception:
+        pass
+    with db._db_lock:
+        if getattr(db, "_db_conn", None) is not None:
+            db._db_conn.close()
+            db._db_conn = None
     config.set_database_path(original_path)
 
 
