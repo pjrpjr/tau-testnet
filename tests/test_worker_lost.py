@@ -804,13 +804,15 @@ _OWNERS = {
     "tau_authority.py": "WorkerLost",
     "tau_preflight.py": "WorkerLost",
     "tau_policy.py": "WorkerLost",
+    "tau_rule_view.py": "WorkerLost",
+    "tau_rule_view_worker.py": "WorkerLost",
     # These go through an AdmissionContext, which turns the loss into
     # AdmissionUnavailable at its own edge.
     os.path.join("commands", "getapprovalpreview.py"): "AdmissionUnavailable",
     os.path.join("commands", "sendtx.py"): "AdmissionUnavailable",
 }
 
-_SKIP_DIRS = {".git", ".claude", ".local", "venv", ".venv", "data", "tests",
+_SKIP_DIRS = {".git", ".claude", ".local", "venv", ".venv", ".venv315", "data", "tests",
               "scripts", "web-wallet", "android", "docs", "node_modules",
               "__pycache__", "py_ecc", "build", "tmp"}
 

@@ -68,6 +68,7 @@ from tau_rule_formula import (
 )
 from tau_rule_view_store import RuleViewStore, sidecar_db_path
 from tau_rule_view_worker import RuleCheckWorker
+from tau_speculation import WorkerLost
 
 logger = logging.getLogger(__name__)
 
@@ -495,9 +496,12 @@ class _WarmCanonicalWorker:
                         "skipped_steps": 0,
                         "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
                     }
-                except Exception as exc:
+                except (Exception, WorkerLost) as exc:
                     logger.warning("Warm canonical worker incremental advance failed (%s); rebuilding", exc)
-                    self._session.dispose()
+                    try:
+                        self._session.dispose()
+                    except Exception:
+                        pass
                     self._session = None
                     self.replacements += 1
                     self.last_replacement_reason = f"incremental_error:{type(exc).__name__}"
@@ -626,7 +630,7 @@ def replay_canonical_step_faithful(
         else:
             session.dispose()
         return out
-    except Exception as exc:
+    except (Exception, WorkerLost) as exc:
         try:
             session.dispose()
         except Exception:
@@ -642,7 +646,7 @@ def replay_canonical_step_faithful(
             "replayed_entries": replayed,
             "replayed_steps": step_count,
             "skipped_steps": 0,
-            "error": str(exc),
+            "error": f"worker_lost: {exc}" if isinstance(exc, WorkerLost) else str(exc),
             "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
         }
 
@@ -712,7 +716,7 @@ class _WarmBasePool:
                         return
                 try:
                     sess = self._build_one(baseline_spec, base_units)
-                except Exception:
+                except (Exception, WorkerLost):
                     return
                 with self._lock:
                     if self._key != key or len(self._idle) >= self._pool_size:
@@ -1281,8 +1285,11 @@ class RuleViewService:
         self._frozen_tip_snapshot: Optional[Dict[str, Any]] = None
         self._reorg_count = 0
 
-        # Capacity-1 bounded coalescing background tip worker (Point 5A)
+        # Capacity-1 bounded coalescing background tip worker (Point 5A);
+        # activated lazily on first getactiverules read (or explicit pause/resume)
+        # so pure validator/mining nodes never spawn an unused view worker.
         self._tip_cond = threading.Condition(self._lock)
+        self._bg_classify_enabled = False
         self._tip_worker_stopped = False
         self._tip_worker_paused = False  # test hook to prove burst coalescing deterministically
         self._tip_worker_busy = False
@@ -1349,6 +1356,7 @@ class RuleViewService:
     def set_tip_worker_paused(self, paused: bool) -> None:
         """Pause/resume the capacity-1 coalescing tip worker (used for burst tests)."""
         with self._tip_cond:
+            self._bg_classify_enabled = True
             self._tip_worker_paused = bool(paused)
             if not paused:
                 self._tip_cond.notify_all()
@@ -1441,7 +1449,7 @@ class RuleViewService:
                         )
                     )
                 )
-                if has_rule_change:
+                if has_rule_change and self._bg_classify_enabled:
                     self._schedule_tip_background(
                         block_hash=block.block_hash,
                         block_number=int(block.header.block_number),
@@ -1903,7 +1911,7 @@ class RuleViewService:
                     "verified_tip_clause_root": recovered_tip_root,
                     "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
                 }
-            except Exception as exc:
+            except (Exception, WorkerLost) as exc:
                 logger.warning("Shadow sidecar recovery failed: %s", exc, exc_info=True)
                 return {
                     "ok": False,
@@ -1941,6 +1949,7 @@ class RuleViewService:
         Never holds `_chain_lock` / `_db_lock` across Tau worker IPC.
         """
         started = time.monotonic()
+        self._bg_classify_enabled = True
 
         # 1. If a chain rebuild is in progress, return the frozen last-committed
         # snapshot immediately (never mix half-rebuilt SQLite rows with prior head).
