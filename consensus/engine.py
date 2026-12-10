@@ -63,14 +63,18 @@ from .payment_rules import (
     PaymentHolding,
     PaymentRuleEntry,
     PaymentRuleError,
+    SELF_SUB_RULE_SLOT,
     TRIGGER_ARRIVAL,
     TRIGGER_CLAIM_DRAW,
     TRIGGER_CLOCK_SWEEP,
+    TRIGGER_DIRECT_OPEN,
+    TX_TYPE_PAYMENT_HOLDING_OPEN,
     TX_TYPE_PAYMENT_RULE_REGISTER,
     TX_TYPE_PAYMENT_RULE_REVOKE,
     TX_TYPE_PAYMENT_STEP,
     build_payment_inputs,
     decode_step_outputs,
+    parse_payment_holding_open,
     parse_payment_rule_register,
     parse_payment_rule_revoke,
     parse_payment_step,
@@ -336,7 +340,7 @@ def _apply_payment_legs(
         elif leg.mode == LEG_MODE_PAY_TO_OWNER:
             credit_fn(rule_owner, leg.amount)
         elif leg.mode == LEG_MODE_OPEN_HOLDING:
-            sub_hash = rule.sub_rules[leg.slot]
+            sub_hash = rule.rule_hash if leg.slot == SELF_SUB_RULE_SLOT else rule.sub_rules[leg.slot]
             hid = compute_payment_holding_id(
                 origin_sender,
                 rule_owner,
@@ -3214,6 +3218,149 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                                 execution_success = False
                             else:
                                 tx_receipt["logs"].append(f"Payment rule revoked slot={rev.rule_slot}")
+
+                    elif tx_type == TX_TYPE_PAYMENT_HOLDING_OPEN:
+                        if (
+                            payment_budget["draws"] >= MAX_HOLDING_DRAW_STEPS_PER_BLOCK
+                            or payment_budget["total"] >= MAX_TOTAL_PAYMENT_STEPS_PER_BLOCK
+                        ):
+                            tx_receipt["reason"] = "payment_block_budget_exceeded"
+                            tx_receipt["logs"].append("Payment step budget exceeded for block")
+                            accepted_in_block = False
+                            hard_reject = True
+                            execution_success = False
+                        else:
+                            try:
+                                popen = parse_payment_holding_open(tx)
+                            except PaymentRuleError as exc:
+                                tx_receipt["reason"] = "payment_holding_open_invalid"
+                                tx_receipt["logs"].append(f"Invalid payment_holding_open: {exc}")
+                                accepted_in_block = False
+                                hard_reject = True
+                                execution_success = False
+                            else:
+                                rule = pbook_w.get_slot_rule(popen.owner_pubkey, popen.rule_slot)
+                                if rule is None:
+                                    tx_receipt["reason"] = "payment_rule_unknown"
+                                    tx_receipt["logs"].append(
+                                        f"No payment rule in slot {popen.rule_slot}"
+                                    )
+                                    accepted_in_block = False
+                                    hard_reject = True
+                                    execution_success = False
+                                else:
+                                    pre_fee = 0
+                                    if charge_fee:
+                                        fee_q_inputs = {
+                                            1: "0", 2: _parent_bal(sender), 3: "0", 4: "0",
+                                            **({16: _since_last_transfer(sender)} if cooldown_active else {}),
+                                            5: str(block_timestamp),
+                                            12: "{ #x" + str(sender) + " }:bv[384]",
+                                        }
+                                        if not _session.ready(timeout=5):
+                                            if not replay_mode:
+                                                raise FeeRuleError(
+                                                    f"Tau unavailable measuring fee for payment_holding_open (tx {tx_id})"
+                                                )
+                                        else:
+                                            with tau_manager.tau_comm_lock:
+                                                fq_out = _session.evaluate(
+                                                    fee_q_inputs, multi=True, apply_rules_update=False,
+                                                )
+                                            cons_f = fees.parse_consensus_fee(
+                                                fq_out.get(tau_defs.CONSENSUS_FEE_STREAM_INDEX),
+                                                context=f"tx {tx_id} payment_holding_open",
+                                            )
+                                            payment_budget["base_fee"] = max(payment_budget["base_fee"], cons_f)
+                                            pre_fee = cons_f + fees.parse_custom_fee(
+                                                fq_out.get(tau_defs.CUSTOM_FEE_STREAM_INDEX),
+                                                context=f"tx {tx_id} payment_holding_open",
+                                            )
+                                        fee_components.append(pre_fee)
+                                        fee_already_measured = True
+                                        if fee_limit_int is not None and pre_fee > fee_limit_int:
+                                            accepted_in_block = False
+                                            hard_reject = True
+                                            execution_success = False
+                                            tx_receipt["reason"] = "fee_limit_exceeded"
+                                            tx_receipt["logs"].append(
+                                                f"Fee {pre_fee} exceeds fee_limit {fee_limit_int}"
+                                            )
+                                        elif _read_bal(sender) < popen.amount + pre_fee:
+                                            accepted_in_block = False
+                                            hard_reject = True
+                                            execution_success = False
+                                            tx_receipt["reason"] = "insufficient_funds"
+                                            tx_receipt["logs"].append(
+                                                f"Insufficient balance for payment_holding_open: need {popen.amount + pre_fee}"
+                                            )
+
+                                    if accepted_in_block and not hard_reject and not tau_manager.is_force_test_enabled():
+                                        import tau_payment
+                                        p_inputs = build_payment_inputs(
+                                            trigger_kind=TRIGGER_DIRECT_OPEN,
+                                            amount=popen.amount,
+                                            block_timestamp=int(block_timestamp or 0),
+                                            block_height=int(block_height or 0),
+                                            caller_pubkey=sender,
+                                            origin_sender=sender,
+                                            rule_owner=sender,
+                                            init_regs=(popen.init_r0, popen.init_r1, popen.init_r2, popen.init_r3),
+                                        )
+                                        step_res = tau_payment.get_payment_evaluator("apply").evaluate(
+                                            rule.rule_text, p_inputs, key=rule.rule_hash.hex(),
+                                        )
+                                        payment_budget["draws"] += 1
+                                        payment_budget["total"] += 1
+                                        eff_sweep_fee = max(payment_budget["base_fee"], MIN_SWEEP_STEP_FEE)
+                                        decoded = decode_step_outputs(
+                                            step_res.outputs,
+                                            rule,
+                                            available_balance=popen.amount,
+                                            block_timestamp=int(block_timestamp or 0),
+                                            sweep_step_fee=eff_sweep_fee,
+                                            holding=None,
+                                            sub_rule_exists=lambda h: pbook_w.get_rule(h) is not None,
+                                        )
+                                        if not decoded.accepted:
+                                            tx_receipt["reason"] = "payment_open_refused"
+                                            tx_receipt["logs"].append(
+                                                f"Payment holding open refused ({decoded.reason}); caller charged fee {pre_fee}"
+                                            )
+                                        else:
+                                            total_planned = sum(
+                                                l.amount + l.fee_reserve for l in decoded.legs
+                                            )
+                                            if total_planned > 0:
+                                                staged_writes[sender] = _read_bal(sender) - total_planned
+
+                                            def _credit_open(addr: str, amt: int) -> None:
+                                                if amt > 0:
+                                                    staged_writes[addr] = _read_bal(addr) + amt
+
+                                            legs_ok, legs_err, total_emitted, leg_events = _apply_payment_legs(
+                                                decoded,
+                                                rule,
+                                                pbook=pbook_w,
+                                                origin_sender=sender,
+                                                rule_owner=sender,
+                                                nonce_tag=f"opn:{tx_id}:{sender}:{popen.rule_slot}",
+                                                block_height=int(block_height or 0),
+                                                block_timestamp=int(block_timestamp or 0),
+                                                credit_fn=_credit_open,
+                                            )
+                                            if not legs_ok:
+                                                staged_writes.clear()
+                                                tx_receipt["reason"] = "payment_open_refused"
+                                                tx_receipt["logs"].append(
+                                                    f"Payment holding open refused ({legs_err}); caller charged fee {pre_fee}"
+                                                )
+                                            else:
+                                                if leg_events:
+                                                    tx_receipt.setdefault("payment_events", []).extend(leg_events)
+                                                tx_receipt["logs"].append(
+                                                    f"Payment holding open applied slot={popen.rule_slot} emitted={total_emitted}"
+                                                )
 
                     else:  # TX_TYPE_PAYMENT_STEP
                         if (

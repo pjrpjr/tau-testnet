@@ -70,12 +70,16 @@ from consensus.retractable import (
     validate_park_shape,
 )
 from consensus.payment_rules import (
+    MAX_OPEN_HOLDINGS_PER_ACCOUNT,
+    MAX_OPEN_HOLDINGS_TOTAL,
     MAX_PAYMENT_RULES_PER_ACCOUNT,
     MAX_PAYMENT_RULES_TOTAL,
+    TX_TYPE_PAYMENT_HOLDING_OPEN,
     TX_TYPE_PAYMENT_RULE_REGISTER,
     TX_TYPE_PAYMENT_RULE_REVOKE,
     TX_TYPE_PAYMENT_STEP,
     PaymentRuleError,
+    parse_payment_holding_open,
     parse_payment_rule_register,
     parse_payment_rule_revoke,
     parse_payment_step,
@@ -1835,6 +1839,30 @@ def validate_payment_step_payload(
     return success({"holding_id": step.holding_id.hex(), "amount": step.amount})
 
 
+def validate_payment_holding_open_payload(
+    payload: Dict, tip_view: TipAdmissionView
+) -> AdmissionResult:
+    try:
+        popen = parse_payment_holding_open(payload)
+    except PaymentRuleError as exc:
+        return format_error(f"Malformed payment_holding_open: {exc}", code="INVALID_PARAMS")
+    slot_row = tip_view.get_payment_slot(popen.owner_pubkey, popen.rule_slot)
+    if slot_row is None:
+        return format_error(
+            f"No active payment rule in slot '{popen.rule_slot}'.",
+            code="PAYMENT_RULE_UNKNOWN",
+        )
+    return success({
+        "rule_slot": popen.rule_slot,
+        "rule_hash": slot_row["rule_hash"],
+        "amount": popen.amount,
+        "init_r0": popen.init_r0,
+        "init_r1": popen.init_r1,
+        "init_r2": popen.init_r2,
+        "init_r3": popen.init_r3,
+    })
+
+
 # Two types carried a height deadline before this was general, each with its own
 # window, and those windows are what their senders and tests already use. The
 # generic ceiling applies to everything else.
@@ -1954,6 +1982,9 @@ def validate_mempool_admission(
 
     elif tx_type == TX_TYPE_PAYMENT_STEP:
          return validate_payment_step_payload(payload, tip_view)
+
+    elif tx_type == TX_TYPE_PAYMENT_HOLDING_OPEN:
+         return validate_payment_holding_open_payload(payload, tip_view)
 
     else:
          return format_error(f"Unknown or unsupported tx_type exclusively restricted natively: {tx_type}")

@@ -27,6 +27,7 @@ from consensus.rule_offers import (
 )
 from consensus.retractable import TX_TYPE_RETRACT_TRANSFER, TX_TYPE_RETRACTABLE_TRANSFER, RETRACTABLE_TX_TYPES
 from consensus.payment_rules import (
+    TX_TYPE_PAYMENT_HOLDING_OPEN,
     TX_TYPE_PAYMENT_RULE_REGISTER,
     TX_TYPE_PAYMENT_RULE_REVOKE,
     TX_TYPE_PAYMENT_STEP,
@@ -1571,6 +1572,8 @@ def _queue_transaction(json_blob: str, propagate: bool, *, dry_run: bool,
                     fee_limit=fee_limit_int,
                 )
             sum_amounts = sum(amt for _, _, amt in all_validated_transfers)
+            if tx_type == TX_TYPE_PAYMENT_HOLDING_OPEN:
+                sum_amounts += int(admission_eval.data.get("amount", 0))
             required_funds = sum_amounts + estimated_fee_total
             sender_balance = chain_state.get_committed_spendable_balance(sender_pubkey)
             if sender_balance < required_funds:

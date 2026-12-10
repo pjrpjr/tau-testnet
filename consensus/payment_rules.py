@@ -41,11 +41,13 @@ from consensus.serialization import (
 TX_TYPE_PAYMENT_RULE_REGISTER = "payment_rule_register"
 TX_TYPE_PAYMENT_RULE_REVOKE = "payment_rule_revoke"
 TX_TYPE_PAYMENT_STEP = "payment_step"
+TX_TYPE_PAYMENT_HOLDING_OPEN = "payment_holding_open"
 
 PAYMENT_TX_TYPES = frozenset({
     TX_TYPE_PAYMENT_RULE_REGISTER,
     TX_TYPE_PAYMENT_RULE_REVOKE,
     TX_TYPE_PAYMENT_STEP,
+    TX_TYPE_PAYMENT_HOLDING_OPEN,
 })
 
 # --- Trigger & leg mode enums (written/read on bv[8] streams) ----------------
@@ -53,6 +55,12 @@ PAYMENT_TX_TYPES = frozenset({
 TRIGGER_ARRIVAL = 1
 TRIGGER_CLAIM_DRAW = 2
 TRIGGER_CLOCK_SWEEP = 3
+TRIGGER_DIRECT_OPEN = 4
+
+# Sentinel slot value for OPEN_HOLDING legs: pin the emitting rule's own hash
+# (lets one self-contained rule handle DIRECT_OPEN + CLAIM_DRAW + CLOCK_SWEEP
+# without wrapper rules or cyclic sub_rule hashes).
+SELF_SUB_RULE_SLOT = 255
 
 LEG_MODE_NOP = 0
 LEG_MODE_DIRECT_PAY = 1
@@ -77,9 +85,10 @@ OUTCOME_CLOSED_ZERO_BALANCE = 3
 # --- Consensus-frozen static rule complexity limits (TFDS) -------------------
 
 MAX_PAYMENT_RULE_BYTES = 2048
-MAX_PAYMENT_RULE_NODES = 160
+MAX_PAYMENT_RULE_NODES = 220
 MAX_PAYMENT_RULE_DEPTH = 18
-MAX_PAYMENT_RULE_COMPARISONS = 32
+MAX_PAYMENT_RULE_COMPARISONS = 64
+MAX_PAYMENT_RULE_COND_COMPARISONS = 32
 MAX_PAYMENT_RULE_LEAVES = 6
 MAX_PAYMENT_RULE_DECISION_DEPTH = 4
 MAX_PAYMENT_RULE_OUTPUTS = 16
@@ -133,6 +142,7 @@ class PaymentRuleScreen:
     declared_inputs: FrozenSet[int]
     leaves: int
     decision_depth: int
+    cond_cmps: int
     bv384_cmps: int
     arith_ops: int
     divmod_ops: int
@@ -157,6 +167,7 @@ class _TFDSParser:
         self.match = self._match_parens(tokens)
         self.leaves = 0
         self.max_decision_depth = 0
+        self.cond_cmps = 0
         self.bv384_cmps = 0
         self.arith_ops = 0
         self.divmod_ops = 0
@@ -349,6 +360,7 @@ class _TFDSParser:
             raise PaymentRuleError(
                 f"bitvector width mismatch across '{op}': bv[{lw}] vs bv[{rw}]."
             )
+        self.cond_cmps += 1
         if lw == 384:
             if op not in _BV384_ALLOWED_CMPS:
                 raise PaymentRuleError(
@@ -572,6 +584,11 @@ def screen_payment_rule_text(rule_text: str) -> PaymentRuleScreen:
         raise PaymentRuleError(
             f"payment rule exceeds MAX_PAYMENT_RULE_OUTPUTS ({len(first_set)} > {MAX_PAYMENT_RULE_OUTPUTS})."
         )
+    if parser.cond_cmps > MAX_PAYMENT_RULE_COND_COMPARISONS:
+        raise PaymentRuleError(
+            f"payment rule exceeds MAX_PAYMENT_RULE_COND_COMPARISONS "
+            f"({parser.cond_cmps} > {MAX_PAYMENT_RULE_COND_COMPARISONS})."
+        )
     if parser.bv384_cmps > MAX_PAYMENT_RULE_BV384_CMPS:
         raise PaymentRuleError(
             f"payment rule exceeds MAX_PAYMENT_RULE_BV384_CMPS "
@@ -594,6 +611,7 @@ def screen_payment_rule_text(rule_text: str) -> PaymentRuleScreen:
         declared_inputs=frozenset(parser.inputs_used),
         leaves=parser.leaves,
         decision_depth=parser.max_decision_depth,
+        cond_cmps=parser.cond_cmps,
         bv384_cmps=parser.bv384_cmps,
         arith_ops=parser.arith_ops,
         divmod_ops=parser.divmod_ops,
@@ -644,6 +662,17 @@ class PaymentStepTx:
     caller_pubkey: str
     holding_id: bytes
     amount: int
+
+
+@dataclass(frozen=True)
+class PaymentHoldingOpenTx:
+    owner_pubkey: str
+    rule_slot: str
+    amount: int
+    init_r0: int = 0
+    init_r1: int = 0
+    init_r2: int = 0
+    init_r3: int = 0
 
 
 def parse_payment_rule_register(tx: Dict[str, Any]) -> PaymentRuleRegisterTx:
@@ -700,6 +729,33 @@ def parse_payment_step(tx: Dict[str, Any]) -> PaymentStepTx:
     if not _is_int(amount) or amount < 0 or amount > tau_defs.MAX_TRANSFER_VALUE:
         raise PaymentRuleError(f"amount must be an integer in 0..{tau_defs.MAX_TRANSFER_VALUE}.")
     return PaymentStepTx(caller_pubkey=caller, holding_id=bytes.fromhex(raw_hid), amount=amount)
+
+
+def parse_payment_holding_open(tx: Dict[str, Any]) -> PaymentHoldingOpenTx:
+    if not isinstance(tx, dict):
+        raise PaymentRuleError("transaction must be an object.")
+    owner = _check_pubkey(tx.get("sender_pubkey"), "sender_pubkey")
+    slot = tx.get("rule_slot")
+    if not isinstance(slot, str) or not _SLOT_RE.match(slot):
+        raise PaymentRuleError("rule_slot must be 'arrival' or 'template:<name>'.")
+    amount = tx.get("amount")
+    if not _is_int(amount) or amount <= 0 or amount > tau_defs.MAX_TRANSFER_VALUE:
+        raise PaymentRuleError(f"amount must be an integer in 1..{tau_defs.MAX_TRANSFER_VALUE}.")
+    regs: List[int] = []
+    for k in ("init_r0", "init_r1", "init_r2", "init_r3"):
+        val = tx.get(k, 0)
+        if not _is_int(val) or val < 0 or val > tau_defs.MAX_TRANSFER_VALUE:
+            raise PaymentRuleError(f"{k} must be an integer in 0..{tau_defs.MAX_TRANSFER_VALUE}.")
+        regs.append(val)
+    return PaymentHoldingOpenTx(
+        owner_pubkey=owner,
+        rule_slot=slot,
+        amount=amount,
+        init_r0=regs[0],
+        init_r1=regs[1],
+        init_r2=regs[2],
+        init_r3=regs[3],
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -764,10 +820,16 @@ def build_payment_inputs(
     origin_sender: str,
     rule_owner: str,
     holding: Optional[PaymentHolding] = None,
+    init_regs: Tuple[int, int, int, int] = (0, 0, 0, 0),
 ) -> Dict[str, str]:
     """Canonical bare payment-band input map keyed by `i300`..`i314`."""
     def _pk_lit(pk: str) -> str:
         return "0" if not pk else "#x" + pk.lower()
+
+    r0 = holding.r0 if holding else init_regs[0]
+    r1 = holding.r1 if holding else init_regs[1]
+    r2 = holding.r2 if holding else init_regs[2]
+    r3 = holding.r3 if holding else init_regs[3]
 
     return {
         "i300": str(int(trigger_kind)),
@@ -779,10 +841,10 @@ def build_payment_inputs(
         "i306": _pk_lit(caller_pubkey),
         "i307": _pk_lit(origin_sender),
         "i308": _pk_lit(rule_owner),
-        "i309": str(int(holding.r0 if holding else 0)),
-        "i310": str(int(holding.r1 if holding else 0)),
-        "i311": str(int(holding.r2 if holding else 0)),
-        "i312": str(int(holding.r3 if holding else 0)),
+        "i309": str(int(r0)),
+        "i310": str(int(r1)),
+        "i311": str(int(r2)),
+        "i312": str(int(r3)),
         "i313": str(int(holding.wake_at_ts if holding else 0)),
         "i314": str(int(holding.created_at_ts if holding else 0)),
     }
@@ -865,9 +927,13 @@ def decode_step_outputs(
             if slot < 0 or slot >= len(rule.payees):
                 return _refuse(f"leg{leg_idx}: payee slot {slot} out of range (len={len(rule.payees)})")
         elif mode == LEG_MODE_OPEN_HOLDING:
-            if slot < 0 or slot >= len(rule.sub_rules):
-                return _refuse(f"leg{leg_idx}: sub_rule slot {slot} out of range (len={len(rule.sub_rules)})")
-            if sub_rule_exists is not None and not sub_rule_exists(rule.sub_rules[slot]):
+            if slot == SELF_SUB_RULE_SLOT:
+                target_sub_hash = rule.rule_hash
+            else:
+                if slot < 0 or slot >= len(rule.sub_rules):
+                    return _refuse(f"leg{leg_idx}: sub_rule slot {slot} out of range (len={len(rule.sub_rules)})")
+                target_sub_hash = rule.sub_rules[slot]
+            if sub_rule_exists is not None and not sub_rule_exists(target_sub_hash):
                 return _refuse(f"leg{leg_idx}: sub_rule hash not registered")
             if fres < min_reserve:
                 return _refuse(f"leg{leg_idx}: fee_reserve {fres} below minimum {min_reserve}")

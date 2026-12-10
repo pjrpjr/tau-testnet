@@ -118,6 +118,7 @@ _SNAPSHOT_TX_TYPES = frozenset({
     "payment_rule_register",
     "payment_rule_revoke",
     "payment_step",
+    "payment_holding_open",
 })
 
 # Threads for transactions that can wait for an admission slot, twice the
@@ -886,7 +887,7 @@ class NetworkService:
     async def _on_transaction_gossip(self, envelope: Dict[str, Any]) -> None:
         await self._process_gossip_payload(
             envelope,
-            allowed_types={"user_tx", "payment_rule_register", "payment_rule_revoke", "payment_step"},
+            allowed_types={"user_tx", "payment_rule_register", "payment_rule_revoke", "payment_step", "payment_holding_open"},
             type_limits=TAU_MAX_TX_BYTES_BY_TYPE,
         )
 
@@ -1013,6 +1014,10 @@ class NetworkService:
         elif tx_type == "payment_step":
             if "holding_id" not in p_dict or "amount" not in p_dict:
                 logger.debug("Gossip rejected: payment_step missing holding_id or amount")
+                return
+        elif tx_type == "payment_holding_open":
+            if "rule_slot" not in p_dict or "amount" not in p_dict:
+                logger.debug("Gossip rejected: payment_holding_open missing rule_slot or amount")
                 return
 
         try:

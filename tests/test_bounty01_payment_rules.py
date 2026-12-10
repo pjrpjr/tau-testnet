@@ -187,3 +187,81 @@ def test_decode_step_outputs_enforces_conservation_and_fee_reserve():
         available_balance=1000, block_timestamp=1700000000, sweep_step_fee=MIN_SWEEP_STEP_FEE,
     )
     assert not dec_wake.accepted and "next_wake_at" in dec_wake.reason
+
+
+def test_payment_holding_open_parsing_signing_self_slot_and_cond_cmp_cap():
+    from consensus.payment_rules import (
+        SELF_SUB_RULE_SLOT,
+        TRIGGER_DIRECT_OPEN,
+        TX_TYPE_PAYMENT_HOLDING_OPEN,
+        build_payment_inputs,
+        parse_payment_holding_open,
+    )
+    from consensus.tx_signing import signing_message_bytes
+
+    tx = {
+        "tx_type": TX_TYPE_PAYMENT_HOLDING_OPEN,
+        "sender_pubkey": ALICE,
+        "sequence_number": 3,
+        "expiration_time": 1800000000,
+        "expire_at_height": 50,
+        "fee_limit": 100,
+        "rule_slot": "template:rent",
+        "amount": 3060,
+        "init_r0": 0,
+        "init_r1": 1000,
+        "init_r2": 3,
+        "init_r3": 0,
+    }
+    parsed = parse_payment_holding_open(tx)
+    assert parsed.owner_pubkey == ALICE and parsed.amount == 3060 and parsed.init_r1 == 1000 and parsed.init_r2 == 3
+
+    # Mutating init_r1 must change canonical signing bytes
+    b1 = signing_message_bytes(tx)
+    b2 = signing_message_bytes({**tx, "init_r1": 999})
+    assert b1 != b2
+
+    # build_payment_inputs passes init_regs on DIRECT_OPEN
+    inps = build_payment_inputs(
+        trigger_kind=TRIGGER_DIRECT_OPEN,
+        amount=3060,
+        block_timestamp=1700000000,
+        block_height=10,
+        caller_pubkey=ALICE,
+        origin_sender=ALICE,
+        rule_owner=ALICE,
+        init_regs=(0, 1000, 3, 0),
+    )
+    assert inps["i300"] == "4" and inps["i310"] == "1000" and inps["i311"] == "3"
+
+    # SELF_SUB_RULE_SLOT (255) allows a rule to open a holding pinned to itself
+    book = PaymentBook()
+    e_rent = book.register_rule(PaymentRuleRegisterTx(ALICE, "template:rent", RULE_ALLOW, (CAROL,), ()))
+    dec = decode_step_outputs(
+        {
+            "o300": 1,
+            "o301": LEG_MODE_OPEN_HOLDING,
+            "o302": SELF_SUB_RULE_SLOT,
+            "o303": 3000,
+            "o304": 60,
+            "o321": 1700000300,
+        },
+        e_rent,
+        available_balance=3060,
+        block_timestamp=1700000000,
+        sweep_step_fee=MIN_SWEEP_STEP_FEE,
+        sub_rule_exists=lambda h: book.get_rule(h) is not None,
+    )
+    assert dec.accepted and len(dec.legs) == 1 and dec.legs[0].slot == SELF_SUB_RULE_SLOT
+
+    # Guard predicate cap (> 32 cond_cmps) must be rejected (balanced && so depth << 18)
+    def _band(xs):
+        if len(xs) == 1:
+            return xs[0]
+        m = len(xs) // 2
+        return f"({_band(xs[:m])}&&{_band(xs[m:])})"
+
+    cond33 = _band([f"(i301[t]:bv[24]>={{ {k} }}:bv[24])" for k in range(1, 34)])
+    too_many_conds = f"always(({cond33})?(o300[t]:bv[8]={{ 1 }}:bv[8]):(o300[t]:bv[8]={{ 0 }}:bv[8]))."
+    with pytest.raises(PaymentRuleError, match="MAX_PAYMENT_RULE_COND_COMPARISONS"):
+        screen_payment_rule_text(too_many_conds)

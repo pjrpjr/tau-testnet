@@ -41,6 +41,7 @@ from consensus.payment_rules import (
     TX_TYPE_PAYMENT_RULE_REGISTER,
     TX_TYPE_PAYMENT_RULE_REVOKE,
     TX_TYPE_PAYMENT_STEP,
+    TX_TYPE_PAYMENT_HOLDING_OPEN,
 )
 from consensus.rule_offers import (
     TX_TYPE_RULE_OFFER,
@@ -138,6 +139,13 @@ def signing_message_bytes(payload: Dict[str, Any]) -> bytes:
     elif tx_type == TX_TYPE_PAYMENT_STEP:
         signing_dict["holding_id"] = payload.get("holding_id")
         signing_dict["amount"] = payload.get("amount")
+    elif tx_type == TX_TYPE_PAYMENT_HOLDING_OPEN:
+        signing_dict["rule_slot"] = payload.get("rule_slot")
+        signing_dict["amount"] = payload.get("amount")
+        signing_dict["init_r0"] = payload.get("init_r0", 0)
+        signing_dict["init_r1"] = payload.get("init_r1", 0)
+        signing_dict["init_r2"] = payload.get("init_r2", 0)
+        signing_dict["init_r3"] = payload.get("init_r3", 0)
 
     return json.dumps(signing_dict, sort_keys=True, separators=(",", ":")).encode()
 

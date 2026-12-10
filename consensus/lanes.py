@@ -69,6 +69,7 @@ TAU_EVALUATING_TX_TYPES = frozenset({
     "rule_change_request",
     "payment_rule_register",
     "payment_step",
+    "payment_holding_open",
 })
 
 
