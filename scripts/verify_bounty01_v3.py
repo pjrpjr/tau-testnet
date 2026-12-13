@@ -968,6 +968,7 @@ _REORG_RECEIPTS_CHILD = r'''
 import hashlib, json, os, subprocess, sys
 os.environ["TAU_ENV"] = "test"
 os.environ["TAU_FORCE_TEST"] = "0"
+os.environ["TAU_DATA_DIR"] = os.environ["REORG_WORK"]
 
 from py_ecc.bls import G2Basic as bls
 import config, db, tau_native, tau_manager, chain_state
@@ -1024,7 +1025,7 @@ def init_node_db(db_file):
         tau_manager.tau_direct_interface = tau_native.TauInterface(config.TAU_PROGRAM_FILE)
         tau_manager.tau_test_mode = False
         tau_manager.tau_process_ready.set()
-        plan = chain_state.get_tau_restore_plan(use_persisted_state=False)
+        plan = chain_state.get_tau_restore_plan(use_persisted_state=True)
         chain_state.replay_tau_restore_plan(plan, source_prefix="startup")
         tau_manager.tau_ready.set()
 
