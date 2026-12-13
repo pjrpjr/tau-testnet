@@ -216,6 +216,78 @@ def test_tfds_v3_rejects_all_measured_build_explosion_counterexamples():
     with pytest.raises(PaymentRuleError, match="MAX_PAYMENT_RULE_COND_CMPS_PER_GUARD"):
         screen_payment_rule_text(too_wide_guard)
 
+    # 9. TFDS-v3.1: bitwise operators (&, |, ^, ') forbidden anywhere (closes @forkproven fc6f3546 ~25-28s blowup)
+    for bad_bw in [
+        "always ( ((i313[t]:bv[64] | i304[t]:bv[64]) = { 1 }:bv[64]) ? (o300[t]:bv[8] = { 1 }:bv[8]) : (o300[t]:bv[8] = { 0 }:bv[8]) ).",
+        "always ( ((i311[t]:bv[24] & i301[t]:bv[24]) >= i301[t]:bv[24]) ? (o300[t]:bv[8] = { 1 }:bv[8]) : (o300[t]:bv[8] = { 0 }:bv[8]) ).",
+        "always ( ((i312[t]:bv[24] ^ i302[t]:bv[24]) < i301[t]:bv[24]) ? (o300[t]:bv[8] = { 1 }:bv[8]) : (o300[t]:bv[8] = { 0 }:bv[8]) ).",
+        "always ( (i300[t]:bv[8] = { 1 }:bv[8]) ? ((o300[t]:bv[8] = { 1 }:bv[8]) && (o303[t]:bv[24] = (i301[t]:bv[24]'))) : ((o300[t]:bv[8] = { 0 }:bv[8]) && (o303[t]:bv[24] = { 0 }:bv[24])) ).",
+    ]:
+        with pytest.raises(PaymentRuleError, match="bitwise"):
+            screen_payment_rule_text(bad_bw)
+
+    # 10. Exact @forkproven fc6f3546 & 239d234a hill-climbed counterexamples (formerly TFDS-v3 admissible, ~25-28s build)
+    forkproven_fc6f = (
+        "always ((((i313[t]:bv[64] | i304[t]:bv[64]) = {10600383471942682191}:bv[64]) && "
+        "((i314[t]:bv[64] | i305[t]:bv[64]) > {1633470}:bv[64]) && "
+        "(i314[t]:bv[64] != {11188548611335366650}:bv[64]) && "
+        "(i300[t]:bv[8] <= {222}:bv[8]) && "
+        "((i309[t]:bv[24] + (i310[t]:bv[24] | i302[t]:bv[24])) > i311[t]:bv[24]) && "
+        "(i300[t]:bv[8] <= i300[t]:bv[8])) ? "
+        "(o300[t]:bv[8] = {1}:bv[8] && "
+        "o303[t]:bv[24] = (({13518321}:bv[24] * (i311[t]:bv[24] + i310[t]:bv[24])) * {10144193}:bv[24]) && "
+        "o304[t]:bv[24] = ({16777215}:bv[24] * ((i312[t]:bv[24] % {13}:bv[24]) | ((i310[t]:bv[24] % {97}:bv[24]) / {13}:bv[24]))) && "
+        "o307[t]:bv[24] = ((i311[t]:bv[24] - i309[t]:bv[24]) ^ ({16777213}:bv[24] * (i301[t]:bv[24] / {8388607}:bv[24])))) : "
+        "((((i301[t]:bv[24] | i311[t]:bv[24]) < {8604867}:bv[24]) && "
+        "((i311[t]:bv[24] & i301[t]:bv[24]) >= i301[t]:bv[24]) && "
+        "(i306[t]:bv[384] != i307[t]:bv[384]) && "
+        "(((i312[t]:bv[24] - i301[t]:bv[24]) + i302[t]:bv[24]) != i309[t]:bv[24]) && "
+        "(i304[t]:bv[64] > i305[t]:bv[64]) && (i313[t]:bv[64] = i305[t]:bv[64])) ? "
+        "(o300[t]:bv[8] = {1}:bv[8] && o303[t]:bv[24] = i309[t]:bv[24] && o304[t]:bv[24] = i301[t]:bv[24] && o307[t]:bv[24] = i309[t]:bv[24]) : "
+        "(((i312[t]:bv[24] = {8773755}:bv[24]) && ((i312[t]:bv[24] ^ i302[t]:bv[24]) < i301[t]:bv[24]) && "
+        "(i303[t]:bv[24] <= {4095}:bv[24]) && (({16777213}:bv[24] - i302[t]:bv[24]) < i309[t]:bv[24]) && "
+        "(i300[t]:bv[8] >= i300[t]:bv[8]) && (((i303[t]:bv[24] - i303[t]:bv[24]) + i311[t]:bv[24]) >= i301[t]:bv[24])) ? "
+        "(o300[t]:bv[8] = {1}:bv[8] && o303[t]:bv[24] = i312[t]:bv[24] && o304[t]:bv[24] = i301[t]:bv[24] && o307[t]:bv[24] = i303[t]:bv[24]) : "
+        "(o300[t]:bv[8] = {1}:bv[8] && o303[t]:bv[24] = i310[t]:bv[24] && o304[t]:bv[24] = i312[t]:bv[24] && o307[t]:bv[24] = i310[t]:bv[24]))))."
+    )
+    assert hashlib.sha256(forkproven_fc6f.encode()).hexdigest().startswith("fc6f354647e74912")
+    with pytest.raises(PaymentRuleError, match="bitwise operator"):
+        screen_payment_rule_text(forkproven_fc6f)
+
+    # 11. TFDS-v3.1: bv[64] guard arithmetic, >1 op/guard cmp, >4 guard arith total, and >2 non-linear nesting depth
+    bv64_guard_add = (
+        "always ( ((i313[t]:bv[64] + i304[t]:bv[64]) >= { 10 }:bv[64]) ? "
+        "(o300[t]:bv[8] = { 1 }:bv[8]) : (o300[t]:bv[8] = { 0 }:bv[8]) )."
+    )
+    with pytest.raises(PaymentRuleError, match="on bv\\[64\\] is forbidden inside guard"):
+        screen_payment_rule_text(bv64_guard_add)
+
+    chained_guard_cmp = (
+        "always ( (((i312[t]:bv[24] - i301[t]:bv[24]) + i302[t]:bv[24]) != i309[t]:bv[24]) ? "
+        "(o300[t]:bv[8] = { 1 }:bv[8]) : (o300[t]:bv[8] = { 0 }:bv[8]) )."
+    )
+    with pytest.raises(PaymentRuleError, match="MAX_PAYMENT_RULE_GUARD_ARITH_PER_CMP"):
+        screen_payment_rule_text(chained_guard_cmp)
+
+    too_many_guard_arith = (
+        "always ( (((i301[t]:bv[24] + i302[t]:bv[24]) > i303[t]:bv[24]) && "
+        "((i302[t]:bv[24] + i303[t]:bv[24]) > i309[t]:bv[24]) && "
+        "((i303[t]:bv[24] + i309[t]:bv[24]) > i310[t]:bv[24]) && "
+        "((i309[t]:bv[24] + i310[t]:bv[24]) > i311[t]:bv[24]) && "
+        "((i310[t]:bv[24] + i311[t]:bv[24]) > i312[t]:bv[24])) ? "
+        "(o300[t]:bv[8] = { 1 }:bv[8]) : (o300[t]:bv[8] = { 0 }:bv[8]) )."
+    )
+    with pytest.raises(PaymentRuleError, match="MAX_PAYMENT_RULE_GUARD_ARITH_OPS"):
+        screen_payment_rule_text(too_many_guard_arith)
+
+    deep_nonlinear = (
+        "always ( (i300[t]:bv[8] = { 1 }:bv[8]) ? "
+        "((o300[t]:bv[8] = { 1 }:bv[8]) && (o304[t]:bv[24] = ({ 3 }:bv[24] * ((i310[t]:bv[24] % { 97 }:bv[24]) / { 13 }:bv[24])))) : "
+        "((o300[t]:bv[8] = { 0 }:bv[8]) && (o304[t]:bv[24] = { 0 }:bv[24])) )."
+    )
+    with pytest.raises(PaymentRuleError, match="MAX_PAYMENT_RULE_NONLINEAR_DEPTH"):
+        screen_payment_rule_text(deep_nonlinear)
+
 
 def test_payment_book_pinning_replacement_lineage_gc_and_escrow():
     book = PaymentBook()

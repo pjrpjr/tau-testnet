@@ -90,14 +90,19 @@ OUTCOME_CLOSED_RULE = 1
 OUTCOME_CLOSED_SWEEP_FORCED = 2
 OUTCOME_CLOSED_ZERO_BALANCE = 3
 
-# --- Consensus-frozen static rule complexity limits (TFDS-v3) ----------------
+# --- Consensus-frozen static rule complexity limits (TFDS-v3.1) --------------
 # Bounded-normalisation fragment derived empirically from pinned IDNI/tau-lang
-# v0.8.5 (6ea436e8) `tau.get_interpreter` build-cost isolation:
-#   1. Zero non-linear ops (*, /, %) inside guard conditions `Cond`
-#   2. Zero non-linear ops (*, /, %) on bv[64] streams anywhere
-#   3. Flat top-level DNF guards only (ZERO '||' under '&&', ZERO '!' over compound
+# v0.8.5 (6ea436e8) `tau.get_interpreter` build-cost isolation (v3.1 closes the
+# bitwise-guard & deep-nonlinear blowup surfaced by @forkproven fc6f3546):
+#   1. ZERO bitwise ops (&, |, ^, ', <<, >>) anywhere (linear +, - only)
+#   2. ZERO non-linear ops (*, /, %) inside guard conditions `Cond`; ZERO
+#      arithmetic on bv[64] inside guards; <= 1 linear op per guard comparison
+#      and <= 4 guard arithmetic ops total
+#   3. ZERO non-linear ops (*, /, %) on bv[64] anywhere; non-linear nesting
+#      depth <= 2 in bv[24] leaf RHS (permits (a * bps) / 10000, blocks 3-deep)
+#   4. Flat top-level DNF guards only (ZERO '||' under '&&', ZERO '!' over compound
 #      formulas, <= 4 disjuncts/guard, <= 4 '||' total)
-#   4. Tight decision-tree & output-product bounds (<= 4 leaves, depth <= 3,
+#   5. Tight decision-tree & output-product bounds (<= 4 leaves, depth <= 3,
 #      leaves * outputs <= 36, cond_cmps <= 18, per_guard <= 12, bv384_cmps <= 2,
 #      divmod <= 4, mul <= 4, nodes <= 200)
 
@@ -115,8 +120,11 @@ MAX_PAYMENT_RULE_OUTPUTS = 16
 MAX_PAYMENT_RULE_LEAF_OUTPUT_PRODUCT = 36
 MAX_PAYMENT_RULE_BV384_CMPS = 2
 MAX_PAYMENT_RULE_ARITH_OPS = 24
+MAX_PAYMENT_RULE_GUARD_ARITH_OPS = 4
+MAX_PAYMENT_RULE_GUARD_ARITH_PER_CMP = 1
 MAX_PAYMENT_RULE_DIVMOD_OPS = 4
 MAX_PAYMENT_RULE_MUL_OPS = 4
+MAX_PAYMENT_RULE_NONLINEAR_DEPTH = 2
 
 MAX_RULE_PAYEES = 8
 MAX_RULE_SUB_RULES = 8
@@ -159,6 +167,7 @@ _U64_MAX = 0xFFFFFFFFFFFFFFFF
 _BV384_ALLOWED_CMPS = frozenset({"=", "!="})
 _DIVMOD_OPS = frozenset({"/", "%"})
 _NONLINEAR_OPS = frozenset({"*", "/", "%"})
+_ARITH_ALLOWED_OPS = frozenset({"+", "-", "*", "/", "%"})
 _COND_LEVELS = ("||", "&&")
 
 
@@ -212,8 +221,10 @@ class _TFDSParser:
         self.cond_or_ops = 0
         self.bv384_cmps = 0
         self.arith_ops = 0
+        self.guard_arith_ops = 0
         self.divmod_ops = 0
         self.mul_ops = 0
+        self.max_nonlinear_depth = 0
         self.leaf_output_sets: List[FrozenSet[int]] = []
         self.inputs_used: set[int] = set()
 
@@ -267,17 +278,17 @@ class _TFDSParser:
 
     # -- Pure-input bitvector expressions -----------------------------------
 
-    def parse_input_primary(self, *, in_guard: bool = False) -> Tuple[int, Optional[int]]:
-        """Returns (width, const_int_or_None). Forbids any o* stream ref."""
+    def parse_input_primary(self, *, in_guard: bool = False) -> Tuple[int, Optional[int], int]:
+        """Returns (width, const_int_or_None, nonlinear_depth). Forbids any o* stream ref."""
         tok = self.peek()
         if tok is None:
             raise PaymentRuleError("unexpected end of expression.")
         kind, value, _ = tok
         if kind == "op" and value == "(":
             self.pos += 1
-            width, cval = self.parse_input_bf(in_guard=in_guard)
+            width, cval, nl_depth = self.parse_input_bf(in_guard=in_guard)
             self.expect_op(")")
-            return self._postfix(width, cval, in_guard=in_guard)
+            return self._postfix(width, cval, nl_depth, in_guard=in_guard)
         if kind == "ref":
             io, idx = value
             self.pos += 1
@@ -295,12 +306,12 @@ class _TFDSParser:
                     f"input stream i{idx} must be typed bv[{expected}], got bv[{width}]."
                 )
             self.inputs_used.add(idx)
-            return self._postfix(width, None, in_guard=in_guard)
+            return self._postfix(width, None, 0, in_guard=in_guard)
         if kind == "lit":
             self.pos += 1
             cval = self._read_lit_value(value)
             width = self._annotation()
-            return self._postfix(width, cval, in_guard=in_guard)
+            return self._postfix(width, cval, 0, in_guard=in_guard)
         if kind == "num":
             if value not in ("0", "1"):
                 raise PaymentRuleError("unbraced numerals other than 0/1 are forbidden.")
@@ -309,25 +320,31 @@ class _TFDSParser:
                 width = self._annotation()
             else:
                 raise PaymentRuleError("TFDS requires explicit :bv[N] on constants.")
-            return self._postfix(width, int(value), in_guard=in_guard)
+            return self._postfix(width, int(value), 0, in_guard=in_guard)
         raise PaymentRuleError(f"unexpected token {value!r} in input expression.")
 
-    def _postfix(self, width: int, cval: Optional[int], *, in_guard: bool = False) -> Tuple[int, Optional[int]]:
-        while self.peek_op() == "'":
-            if width >= 64:
-                raise PaymentRuleError(f"bitwise complement on bv[{width}] is forbidden.")
-            self.pos += 1
-            self.arith_ops += 1
-            cval = None
-        return width, cval
+    def _postfix(
+        self, width: int, cval: Optional[int], nl_depth: int, *, in_guard: bool = False
+    ) -> Tuple[int, Optional[int], int]:
+        if self.peek_op() == "'":
+            raise PaymentRuleError(
+                "bitwise complement \"'\" is forbidden in TFDS payment rules "
+                "(only linear +, - and bv[24] leaf *, /, % are permitted)."
+            )
+        return width, cval, nl_depth
 
-    def parse_input_bf(self, *, in_guard: bool = False) -> Tuple[int, Optional[int]]:
-        lw, lc = self.parse_input_primary(in_guard=in_guard)
+    def parse_input_bf(self, *, in_guard: bool = False) -> Tuple[int, Optional[int], int]:
+        lw, lc, lnl = self.parse_input_primary(in_guard=in_guard)
         kind: Optional[str] = None
         while True:
             op = self.peek_op()
             if op not in _BF_OPS:
-                return lw, lc
+                return lw, lc, lnl
+            if op not in _ARITH_ALLOWED_OPS:
+                raise PaymentRuleError(
+                    f"bitwise operator '{op}' is forbidden in TFDS payment rules "
+                    "(only linear +, - and bv[24] leaf *, /, % are permitted)."
+                )
             if lw == 384:
                 raise PaymentRuleError(
                     f"operator '{op}' on bv[384] is forbidden; bv[384] streams support = and != only."
@@ -336,6 +353,11 @@ class _TFDSParser:
                 raise PaymentRuleError(
                     f"non-linear operator '{op}' is forbidden inside guard conditions "
                     "(guards must use linear +, - and comparisons only)."
+                )
+            if in_guard and lw == 64:
+                raise PaymentRuleError(
+                    f"arithmetic operator '{op}' on bv[64] is forbidden inside guard conditions "
+                    "(use direct bv[64] comparisons in guards; + / - on bv[64] is allowed in leaf RHS)."
                 )
             if lw == 64 and op in _NONLINEAR_OPS:
                 raise PaymentRuleError(
@@ -349,7 +371,7 @@ class _TFDSParser:
             elif op not in _BF_ASSOCIATIVE:
                 raise PaymentRuleError(f"chained '{op}' requires parentheses.")
             self.pos += 1
-            rw, rc = self.parse_input_primary(in_guard=in_guard)
+            rw, rc, rnl = self.parse_input_primary(in_guard=in_guard)
             if rw != lw:
                 raise PaymentRuleError(
                     f"bitvector width mismatch across '{op}': bv[{lw}] vs bv[{rw}]."
@@ -364,9 +386,20 @@ class _TFDSParser:
                 self.divmod_ops += 1
             elif op == "*":
                 self.mul_ops += 1
+            if op in _NONLINEAR_OPS:
+                lnl = max(lnl, rnl) + 1
+                if lnl > self.max_nonlinear_depth:
+                    self.max_nonlinear_depth = lnl
+                if lnl > MAX_PAYMENT_RULE_NONLINEAR_DEPTH:
+                    raise PaymentRuleError(
+                        f"nested non-linear arithmetic depth exceeds "
+                        f"MAX_PAYMENT_RULE_NONLINEAR_DEPTH ({lnl} > {MAX_PAYMENT_RULE_NONLINEAR_DEPTH})."
+                    )
+            else:
+                lnl = max(lnl, rnl)
             self.arith_ops += 1
             lc = None  # compound expression treated as non-literal
-        return lw, lc
+        return lw, lc, lnl
 
     # -- Pure-input boolean guard condition (flat top-level DNF only) --------
 
@@ -486,16 +519,24 @@ class _TFDSParser:
             self._cond_cmp()
 
     def _cond_cmp(self) -> None:
-        lw, _ = self.parse_input_bf(in_guard=True)
+        before_arith = self.arith_ops
+        lw, _, _ = self.parse_input_bf(in_guard=True)
         op = self.peek_op()
         if op not in _CMP_OPS:
             raise PaymentRuleError("expected comparison operator in guard condition.")
         self.pos += 1
-        rw, _ = self.parse_input_bf(in_guard=True)
+        rw, _, _ = self.parse_input_bf(in_guard=True)
         if lw != rw:
             raise PaymentRuleError(
                 f"bitvector width mismatch across '{op}': bv[{lw}] vs bv[{rw}]."
             )
+        cmp_arith = self.arith_ops - before_arith
+        if cmp_arith > MAX_PAYMENT_RULE_GUARD_ARITH_PER_CMP:
+            raise PaymentRuleError(
+                f"guard comparison exceeds MAX_PAYMENT_RULE_GUARD_ARITH_PER_CMP "
+                f"({cmp_arith} > {MAX_PAYMENT_RULE_GUARD_ARITH_PER_CMP})."
+            )
+        self.guard_arith_ops += cmp_arith
         self.cond_cmps += 1
         if lw == 384:
             if op not in _BV384_ALLOWED_CMPS:
@@ -620,7 +661,7 @@ class _TFDSParser:
                 "(relational output constraints are non-deterministic and forbidden)."
             )
         self.pos += 1
-        rhs_w, _ = self.parse_input_bf()
+        rhs_w, _, _ = self.parse_input_bf()
         if rhs_w != lhs_w:
             raise PaymentRuleError(
                 f"output assignment o{idx}:bv[{lhs_w}] has RHS width bv[{rhs_w}]."
@@ -745,6 +786,11 @@ def screen_payment_rule_text(rule_text: str) -> PaymentRuleScreen:
         raise PaymentRuleError(
             f"payment rule exceeds MAX_PAYMENT_RULE_ARITH_OPS "
             f"({parser.arith_ops} > {MAX_PAYMENT_RULE_ARITH_OPS})."
+        )
+    if parser.guard_arith_ops > MAX_PAYMENT_RULE_GUARD_ARITH_OPS:
+        raise PaymentRuleError(
+            f"payment rule exceeds MAX_PAYMENT_RULE_GUARD_ARITH_OPS "
+            f"({parser.guard_arith_ops} > {MAX_PAYMENT_RULE_GUARD_ARITH_OPS})."
         )
     if parser.divmod_ops > MAX_PAYMENT_RULE_DIVMOD_OPS:
         raise PaymentRuleError(
