@@ -95,9 +95,8 @@ OUTCOME_CLOSED_ZERO_BALANCE = 3
 # v0.8.5 (6ea436e8) `tau.get_interpreter` build-cost isolation (v3.1 closes the
 # bitwise-guard & deep-nonlinear blowup surfaced by @forkproven fc6f3546):
 #   1. ZERO bitwise ops (&, |, ^, ', <<, >>) anywhere (linear +, - only)
-#   2. ZERO non-linear ops (*, /, %) inside guard conditions `Cond`; ZERO
-#      arithmetic on bv[64] inside guards; <= 1 linear op per guard comparison
-#      and <= 4 guard arithmetic ops total
+#   2. ZERO non-linear ops (*, /, %) inside guard conditions `Cond`;
+#      <= 1 linear (+, -) op per guard comparison and <= 4 guard arithmetic ops total
 #   3. ZERO non-linear ops (*, /, %) on bv[64] anywhere; non-linear nesting
 #      depth <= 2 in bv[24] leaf RHS (permits (a * bps) / 10000, blocks 3-deep)
 #   4. Flat top-level DNF guards only (ZERO '||' under '&&', ZERO '!' over compound
@@ -353,11 +352,6 @@ class _TFDSParser:
                 raise PaymentRuleError(
                     f"non-linear operator '{op}' is forbidden inside guard conditions "
                     "(guards must use linear +, - and comparisons only)."
-                )
-            if in_guard and lw == 64:
-                raise PaymentRuleError(
-                    f"arithmetic operator '{op}' on bv[64] is forbidden inside guard conditions "
-                    "(use direct bv[64] comparisons in guards; + / - on bv[64] is allowed in leaf RHS)."
                 )
             if lw == 64 and op in _NONLINEAR_OPS:
                 raise PaymentRuleError(

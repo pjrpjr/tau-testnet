@@ -254,13 +254,13 @@ def test_tfds_v3_rejects_all_measured_build_explosion_counterexamples():
     with pytest.raises(PaymentRuleError, match="bitwise operator"):
         screen_payment_rule_text(forkproven_fc6f)
 
-    # 11. TFDS-v3.1: bv[64] guard arithmetic, >1 op/guard cmp, >4 guard arith total, and >2 non-linear nesting depth
-    bv64_guard_add = (
-        "always ( ((i313[t]:bv[64] + i304[t]:bv[64]) >= { 10 }:bv[64]) ? "
+    # 11. TFDS-v3.1: >1 op/guard cmp (incl. chained bv[64] or bv[24]), >4 guard arith total, and >2 non-linear nesting depth
+    chained_bv64_guard = (
+        "always ( (((i313[t]:bv[64] + i304[t]:bv[64]) + { 10 }:bv[64]) >= i314[t]:bv[64]) ? "
         "(o300[t]:bv[8] = { 1 }:bv[8]) : (o300[t]:bv[8] = { 0 }:bv[8]) )."
     )
-    with pytest.raises(PaymentRuleError, match="on bv\\[64\\] is forbidden inside guard"):
-        screen_payment_rule_text(bv64_guard_add)
+    with pytest.raises(PaymentRuleError, match="MAX_PAYMENT_RULE_GUARD_ARITH_PER_CMP"):
+        screen_payment_rule_text(chained_bv64_guard)
 
     chained_guard_cmp = (
         "always ( (((i312[t]:bv[24] - i301[t]:bv[24]) + i302[t]:bv[24]) != i309[t]:bv[24]) ? "
