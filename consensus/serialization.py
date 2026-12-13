@@ -782,3 +782,277 @@ def compute_retractable_book_root(
     out.extend(encode_uint64(int(resolved_count)))
     out.extend(encode_hash32(resolved_acc))
     return blake3(bytes(out)).digest()
+
+
+# --- Programmable payments (Bounty 01) ---------------------------------------
+
+DOMAIN_PAYMENT_RULE_V1 = b"tau.payment.rule.v1"
+DOMAIN_PAYMENT_HOLDING_V1 = b"tau.payment.holding.v1"
+DOMAIN_PAYMENT_RESOLVED_V1 = b"tau.payment.resolved.v1"
+DOMAIN_PAYMENT_BOOK_V1 = b"tau.payment.book.v1"
+DOMAIN_PAYMENT_RECEIPT_V1 = b"tau.payment.receipt.v1"
+DOMAIN_PAYMENT_PAYEE_ACC_V1 = b"tau.payment.payee.acc.v1"
+DOMAIN_PAYMENT_WAKE_TIEBREAK_V1 = b"tau.payment.wake.tiebreak.v1"
+DOMAIN_PAYMENT_MERKLE_LEAF_V1 = b"tau.payment.merkle.leaf.v1"
+DOMAIN_PAYMENT_MERKLE_NODE_V1 = b"tau.payment.merkle.node.v1"
+
+
+def compute_payment_receipt_hash(
+    *,
+    block_height: int,
+    block_timestamp: int,
+    trigger_kind: int,
+    holding_id: Any,
+    payer_pubkey: Any,
+    payee_pubkey: Any,
+    rule_owner_pubkey: Any,
+    rule_hash: Any,
+    leg_mode: int,
+    amount: int,
+    payee_seq: int,
+) -> bytes:
+    """Canonical 32-byte BLAKE3 hash of one committed programmable-payment payout record."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_RECEIPT_V1.decode()))
+    out.extend(encode_uint64(int(block_height)))
+    out.extend(encode_uint64(int(block_timestamp)))
+    out.extend(bytes([int(trigger_kind) & 0xFF]))
+    out.extend(encode_hash32(holding_id))
+    out.extend(encode_pubkey48(payer_pubkey))
+    out.extend(encode_pubkey48(payee_pubkey))
+    out.extend(encode_pubkey48(rule_owner_pubkey))
+    out.extend(encode_hash32(rule_hash))
+    out.extend(bytes([int(leg_mode) & 0xFF]))
+    out.extend(encode_uint64(int(amount)))
+    out.extend(encode_uint64(int(payee_seq)))
+    return blake3(bytes(out)).digest()
+
+
+def compute_payment_payee_acc(prev_acc: Any, payee_seq: int, receipt_hash: Any) -> bytes:
+    """Fold one committed payment receipt into the payee's per-address completeness accumulator."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_PAYEE_ACC_V1.decode()))
+    out.extend(encode_hash32(prev_acc))
+    out.extend(encode_uint64(int(payee_seq)))
+    out.extend(encode_hash32(receipt_hash))
+    return blake3(bytes(out)).digest()
+
+
+def compute_payment_wake_tiebreak(parent_block_hash: Any, holding_id: Any) -> bytes:
+    """Unpredictable parent-block-hash keyed tiebreak preventing holding_id grinding."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_WAKE_TIEBREAK_V1.decode()))
+    if isinstance(parent_block_hash, (bytes, bytearray)) and len(parent_block_hash) == 32:
+        out.extend(encode_hash32(parent_block_hash))
+    elif isinstance(parent_block_hash, str) and len(parent_block_hash) == 64:
+        try:
+            out.extend(encode_hash32(parent_block_hash))
+        except ValueError:
+            out.extend(encode_string(parent_block_hash))
+    else:
+        out.extend(encode_string(str(parent_block_hash or "")))
+    out.extend(encode_hash32(holding_id))
+    return blake3(bytes(out)).digest()
+
+
+def _merkle_leaf(raw_hash: Any) -> bytes:
+    return blake3(DOMAIN_PAYMENT_MERKLE_LEAF_V1 + encode_hash32(raw_hash)).digest()
+
+
+def _merkle_node(left: bytes, right: bytes) -> bytes:
+    return blake3(DOMAIN_PAYMENT_MERKLE_NODE_V1 + left + right).digest()
+
+
+def compute_payment_merkle_root(item_hashes: list) -> bytes:
+    """Domain-separated binary BLAKE3 Merkle root over canonical receipt hashes."""
+    if not item_hashes:
+        return bytes(32)
+    level = [_merkle_leaf(h) for h in item_hashes]
+    while len(level) > 1:
+        nxt = []
+        for i in range(0, len(level), 2):
+            left = level[i]
+            right = level[i + 1] if i + 1 < len(level) else left
+            nxt.append(_merkle_node(left, right))
+        level = nxt
+    return level[0]
+
+
+def compute_payment_merkle_proof(item_hashes: list, index: int) -> list:
+    """Return Merkle inclusion proof steps [{'side': 'L'|'R', 'hash': hex}, ...] for item `index`."""
+    if not item_hashes or index < 0 or index >= len(item_hashes):
+        raise ValueError(f"merkle proof index {index} out of range (len={len(item_hashes)})")
+    level = [_merkle_leaf(h) for h in item_hashes]
+    idx = index
+    proof = []
+    while len(level) > 1:
+        if idx % 2 == 0:
+            sib_idx = idx + 1 if idx + 1 < len(level) else idx
+            proof.append({"side": "R", "hash": level[sib_idx].hex()})
+        else:
+            sib_idx = idx - 1
+            proof.append({"side": "L", "hash": level[sib_idx].hex()})
+        nxt = []
+        for i in range(0, len(level), 2):
+            left = level[i]
+            right = level[i + 1] if i + 1 < len(level) else left
+            nxt.append(_merkle_node(left, right))
+        level = nxt
+        idx //= 2
+    return proof
+
+
+def verify_payment_merkle_proof(item_hash: Any, proof: list, root: Any) -> bool:
+    """Verify a Merkle inclusion proof produced by `compute_payment_merkle_proof`."""
+    try:
+        cur = _merkle_leaf(item_hash)
+        expected_root = encode_hash32(root)
+        for step in proof or []:
+            side = step.get("side")
+            sib = encode_hash32(step.get("hash"))
+            if side == "L":
+                cur = _merkle_node(sib, cur)
+            elif side == "R":
+                cur = _merkle_node(cur, sib)
+            else:
+                return False
+        return cur == expected_root
+    except Exception:
+        return False
+
+
+def compute_payment_rule_hash(
+    owner_pubkey: Any,
+    rule_text: str,
+    payees: list,
+    sub_rules: list,
+) -> bytes:
+    """Content-addressed 32-byte BLAKE3 hash of an immutable payment rule."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_RULE_V1.decode()))
+    out.extend(encode_pubkey48(owner_pubkey))
+    out.extend(encode_string(rule_text))
+    out.extend(encode_uint32(len(payees)))
+    for pk in payees:
+        out.extend(encode_pubkey48(pk))
+    out.extend(encode_uint32(len(sub_rules)))
+    for sr in sub_rules:
+        out.extend(encode_hash32(sr))
+    return blake3(bytes(out)).digest()
+
+
+def compute_payment_holding_id(
+    origin_sender: Any,
+    rule_owner: Any,
+    pinned_rule_hash: Any,
+    nonce_tag: str,
+    leg_index: int,
+    block_height: int,
+    created_at_ts: int,
+) -> bytes:
+    """Deterministic 32-byte BLAKE3 holding_id derived purely from consensus inputs."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_HOLDING_V1.decode()))
+    out.extend(encode_pubkey48(origin_sender))
+    out.extend(encode_pubkey48(rule_owner))
+    out.extend(encode_hash32(pinned_rule_hash))
+    out.extend(encode_string(nonce_tag))
+    out.extend(bytes([int(leg_index) & 0xFF]))
+    out.extend(encode_uint64(int(block_height)))
+    out.extend(encode_uint64(int(created_at_ts)))
+    return blake3(bytes(out)).digest()
+
+
+def compute_payment_resolved_acc(acc: Any, holding_id: Any, outcome: int) -> bytes:
+    """Fold one closed holding into the constant-size resolved commitment."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_RESOLVED_V1.decode()))
+    out.extend(encode_hash32(acc))
+    out.extend(encode_hash32(holding_id))
+    out.extend(bytes([int(outcome) & 0xFF]))
+    return blake3(bytes(out)).digest()
+
+
+def compute_payment_book_root(
+    rule_entries: list,
+    slot_entries: list,
+    holding_entries: list,
+    resolved_count: int,
+    resolved_acc: Any,
+    payee_commitments: Optional[list] = None,
+    last_block_receipts_root: Any = None,
+) -> bytes:
+    """BLAKE3 commitment over all payment rules, active slots, open holdings,
+    resolved acc, per-payee receipt completeness commitments, and block receipts root."""
+    out = bytearray()
+    out.extend(encode_string(DOMAIN_PAYMENT_BOOK_V1.decode()))
+
+    enc_rules = []
+    for rhash, owner, text, payees, sub_rules in (rule_entries or []):
+        buf = bytearray()
+        buf.extend(encode_hash32(rhash))
+        buf.extend(encode_pubkey48(owner))
+        buf.extend(encode_string(text))
+        buf.extend(encode_uint32(len(payees)))
+        for pk in payees:
+            buf.extend(encode_pubkey48(pk))
+        buf.extend(encode_uint32(len(sub_rules)))
+        for sr in sub_rules:
+            buf.extend(encode_hash32(sr))
+        enc_rules.append(bytes(buf))
+    enc_rules.sort()
+    out.extend(encode_uint32(len(enc_rules)))
+    for blob in enc_rules:
+        out.extend(blob)
+
+    enc_slots = []
+    for owner, slot_name, rhash in (slot_entries or []):
+        buf = bytearray()
+        buf.extend(encode_pubkey48(owner))
+        buf.extend(encode_string(slot_name))
+        buf.extend(encode_hash32(rhash))
+        enc_slots.append(bytes(buf))
+    enc_slots.sort()
+    out.extend(encode_uint32(len(enc_slots)))
+    for blob in enc_slots:
+        out.extend(blob)
+
+    enc_holdings = []
+    for (hid, origin, owner, rhash, bal, fres, r0, r1, r2, r3, wake, created, steps) in (holding_entries or []):
+        buf = bytearray()
+        buf.extend(encode_hash32(hid))
+        buf.extend(encode_pubkey48(origin))
+        buf.extend(encode_pubkey48(owner))
+        buf.extend(encode_hash32(rhash))
+        buf.extend(encode_uint64(int(bal)))
+        buf.extend(encode_uint64(int(fres)))
+        buf.extend(encode_uint64(int(r0)))
+        buf.extend(encode_uint64(int(r1)))
+        buf.extend(encode_uint64(int(r2)))
+        buf.extend(encode_uint64(int(r3)))
+        buf.extend(encode_uint64(int(wake)))
+        buf.extend(encode_uint64(int(created)))
+        buf.extend(encode_uint64(int(steps)))
+        enc_holdings.append(bytes(buf))
+    enc_holdings.sort()
+    out.extend(encode_uint32(len(enc_holdings)))
+    for blob in enc_holdings:
+        out.extend(blob)
+
+    out.extend(encode_uint64(int(resolved_count)))
+    out.extend(encode_hash32(resolved_acc))
+
+    enc_payees = []
+    for payee_pk, count, acc in (payee_commitments or []):
+        buf = bytearray()
+        buf.extend(encode_pubkey48(payee_pk))
+        buf.extend(encode_uint64(int(count)))
+        buf.extend(encode_hash32(acc))
+        enc_payees.append(bytes(buf))
+    enc_payees.sort()
+    out.extend(encode_uint32(len(enc_payees)))
+    for blob in enc_payees:
+        out.extend(blob)
+
+    out.extend(encode_hash32(last_block_receipts_root if last_block_receipts_root is not None else bytes(32)))
+    return blake3(bytes(out)).digest()

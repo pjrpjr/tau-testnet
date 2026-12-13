@@ -138,6 +138,17 @@ MAX_AUTHORITY_LEVELS = 4
 _AUTHORITY_KIND_BASE = 2
 RULE_CHANGE_KIND_MAX = 2 * MAX_AUTHORITY_LEVELS + 3
 
+# Programmable payment rule-change kinds (strictly >= 12 so they never collide
+# with the level-0/authority-chain kinds 1..11 above). When an account has an
+# active R1 authority guard, payment rule registration/revocation feeds these
+# kinds on i1 to R1.
+RULE_CHANGE_KIND_SET_PAYMENT_RULE = 12
+RULE_CHANGE_KIND_REVOKE_PAYMENT_RULE = 13
+PAYMENT_RULE_CHANGE_KINDS = (
+    RULE_CHANGE_KIND_SET_PAYMENT_RULE,
+    RULE_CHANGE_KIND_REVOKE_PAYMENT_RULE,
+)
+
 
 def authority_index(level: int) -> int:
     """Registry stream index of R(level), 1 <= level <= MAX_AUTHORITY_LEVELS."""
@@ -371,10 +382,66 @@ APPROVAL_SLOT_BV_WIDTH = 384
 # and a parked request can outlive the mode it was admitted under.
 REQUEST_CUSTOM_INPUT_MIN = APPROVAL_SLOT_BASE + APPROVAL_SLOT_COUNT
 
+# --- Programmable payment band (i300..i314 / o300..o322) ---------------------
+# Dedicated stream namespace for isolated per-account payment rules (Bounty 01).
+# Band 300..322 avoids every host stream (0..25) and every pre-existing custom
+# stream used by legacy tests/wallets (such as 100, 200, 255). Every stream has
+# ONE frozen bitvector width <= 384, enforced identically at admission and apply.
+PAYMENT_BAND_MIN = 300
+PAYMENT_BAND_MAX = 322
+PAYMENT_BAND_OPERATION_KEYS = tuple(range(PAYMENT_BAND_MIN, PAYMENT_BAND_MAX + 1))
+
+PAYMENT_INPUT_WIDTHS = {
+    300: 8,    # trigger_kind: 1=ARRIVAL, 2=CLAIM_DRAW, 3=CLOCK_SWEEP
+    301: 24,   # gross arrival amount or requested draw amount (<= MAX_TRANSFER_VALUE)
+    302: 24,   # current holding principal balance (0 on ARRIVAL)
+    303: 24,   # current holding fee_reserve (0 on ARRIVAL)
+    304: 64,   # block consensus timestamp (i7)
+    305: 64,   # block consensus height (i6)
+    306: 384,  # caller_pubkey (sender on ARRIVAL; signer on CLAIM_DRAW; 0 on SWEEP)
+    307: 384,  # origin_sender_pubkey (payer on ARRIVAL; holding.origin_sender on step)
+    308: 384,  # rule_owner_pubkey (recipient on ARRIVAL; holding.rule_owner on step)
+    309: 24,   # opaque register r0 (node never interprets)
+    310: 24,   # opaque register r1
+    311: 24,   # opaque register r2
+    312: 24,   # opaque register r3
+    313: 64,   # holding scheduled wake_at_ts (0 on ARRIVAL)
+    314: 64,   # holding immutable created_at_ts (0 on ARRIVAL)
+}
+
+PAYMENT_OUTPUT_WIDTHS = {
+    300: 8,    # accept (1=accept/apply, 0=refuse; REQUIRED in every payment rule)
+    # 4 atomic action legs in one step (leg 0..3):
+    301: 8,    # leg0_mode (0=NOP, 1=DIRECT_PAY, 2=OPEN_HOLDING, 3=REFUND_TO_ORIGIN, 4=PAY_TO_OWNER)
+    302: 8,    # leg0_slot (0..7 index into payees or sub_rules)
+    303: 24,   # leg0_amount
+    304: 24,   # leg0_fee_reserve (for OPEN_HOLDING; 0 otherwise)
+    305: 8,    # leg1_mode
+    306: 8,    # leg1_slot
+    307: 24,   # leg1_amount
+    308: 24,   # leg1_fee_reserve
+    309: 8,    # leg2_mode
+    310: 8,    # leg2_slot
+    311: 24,   # leg2_amount
+    312: 24,   # leg2_fee_reserve
+    313: 8,    # leg3_mode
+    314: 8,    # leg3_slot
+    315: 24,   # leg3_amount
+    316: 24,   # leg3_fee_reserve
+    # Opaque state transition + consensus clock schedule + terminal close:
+    317: 24,   # next_r0
+    318: 24,   # next_r1
+    319: 24,   # next_r2
+    320: 24,   # next_r3
+    321: 64,   # next_wake_at (unix timestamp > block_timestamp, or 0)
+    322: 8,    # close_flag (1=close holding & refund remainder to origin_sender; 0=keep open)
+}
+
 # Rule-text screening contexts. Slots are readable in exactly one of them.
 RULE_TEXT_CONTEXT_USER = "user_rule"
 RULE_TEXT_CONTEXT_O5_CLAUSE = "o5_clause"
 RULE_TEXT_CONTEXT_CONSENSUS = "consensus_revision"
+RULE_TEXT_CONTEXT_PAYMENT_RULE = "payment_rule"
 
 
 def approval_slot_indices() -> tuple:
@@ -406,6 +473,9 @@ def reserved_operation_keys(
         # Reserved exactly when the node starts feeding them, mirroring the i13
         # and i16 precedents.
         keys = keys + approval_slot_indices()
+    # Payment band (i300..i322) is always WRITE-reserved on user_tx operations so
+    # no transaction can inject or poison payment-band stream widths.
+    keys = keys + PAYMENT_BAND_OPERATION_KEYS
     return keys
 
 

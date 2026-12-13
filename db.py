@@ -487,6 +487,98 @@ def init_db():
                     PRIMARY KEY (retractable_id, block_hash, outcome)
                 );
             ''')
+            # Programmable payment rules & holdings (Bounty 01): consensus-owned
+            # and bound into consensus_meta_hash, written atomically with accounts.
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS payment_rules_v1 (
+                    rule_hash      TEXT PRIMARY KEY,
+                    owner_pubkey   TEXT NOT NULL,
+                    rule_text      TEXT NOT NULL,
+                    payees_json    TEXT NOT NULL,
+                    sub_rules_json TEXT NOT NULL
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS payment_slots_v1 (
+                    owner_pubkey   TEXT NOT NULL,
+                    rule_slot      TEXT NOT NULL,
+                    rule_hash      TEXT NOT NULL,
+                    PRIMARY KEY (owner_pubkey, rule_slot)
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS payment_holdings_v1 (
+                    holding_id       TEXT PRIMARY KEY,
+                    origin_sender    TEXT NOT NULL,
+                    rule_owner       TEXT NOT NULL,
+                    pinned_rule_hash TEXT NOT NULL,
+                    balance          INTEGER NOT NULL,
+                    fee_reserve      INTEGER NOT NULL,
+                    r0               INTEGER NOT NULL,
+                    r1               INTEGER NOT NULL,
+                    r2               INTEGER NOT NULL,
+                    r3               INTEGER NOT NULL,
+                    wake_at_ts       INTEGER NOT NULL,
+                    created_at_ts    INTEGER NOT NULL,
+                    step_count       INTEGER NOT NULL DEFAULT 0
+                );
+            ''')
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_payment_holdings_wake "
+                "ON payment_holdings_v1(wake_at_ts);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_payment_holdings_owner "
+                "ON payment_holdings_v1(rule_owner);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_payment_holdings_origin "
+                "ON payment_holdings_v1(origin_sender);"
+            )
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS payment_events (
+                    holding_id     TEXT NOT NULL,
+                    block_hash     TEXT NOT NULL,
+                    block_number   INTEGER NOT NULL,
+                    event_kind     TEXT NOT NULL,
+                    detail_json    TEXT NOT NULL DEFAULT '{}',
+                    PRIMARY KEY (holding_id, block_hash, event_kind)
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS payment_payee_commitments_v1 (
+                    payee_pubkey   TEXT PRIMARY KEY,
+                    receipt_count  INTEGER NOT NULL,
+                    acc_hex        TEXT NOT NULL
+                );
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS payment_receipts_v1 (
+                    block_hash        TEXT NOT NULL,
+                    block_receipt_idx INTEGER NOT NULL,
+                    block_number      INTEGER NOT NULL,
+                    block_timestamp   INTEGER NOT NULL,
+                    trigger_kind      INTEGER NOT NULL,
+                    holding_id        TEXT NOT NULL,
+                    payer_pubkey      TEXT NOT NULL,
+                    payee_pubkey      TEXT NOT NULL,
+                    rule_owner_pubkey TEXT NOT NULL,
+                    rule_hash         TEXT NOT NULL,
+                    leg_mode          INTEGER NOT NULL,
+                    amount            INTEGER NOT NULL,
+                    payee_seq         INTEGER NOT NULL,
+                    receipt_hash      TEXT NOT NULL,
+                    PRIMARY KEY (block_hash, block_receipt_idx)
+                );
+            ''')
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_payment_receipts_payee "
+                "ON payment_receipts_v1(payee_pubkey, payee_seq);"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_payment_receipts_height "
+                "ON payment_receipts_v1(block_number);"
+            )
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS peers (
                     peer_id      TEXT PRIMARY KEY,
@@ -2448,7 +2540,7 @@ def set_chain_state_value(key: str, value: str) -> None:
             )
 
 
-def save_canonical_state_atomically(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None):
+def save_canonical_state_atomically(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None, payment_state: Dict | None = None):
     """
     Saves the chain state to the database atomically with Full Replace semantics for accounts, and new v2 update tracking.
 
@@ -2488,6 +2580,7 @@ def save_canonical_state_atomically(head_hash: str, head_num: int, balances: Dic
                 retractable_transfers=retractable_transfers,
                 rule_change_requests=rule_change_requests,
                 shared_rule_budget=shared_rule_budget,
+                payment_state=payment_state,
             )
         _confirm_rule_clauses({'rule_clauses': rule_clauses})
 
@@ -2552,7 +2645,7 @@ def _confirm_rule_clauses(canonical) -> None:
         plan.confirm()
 
 
-def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None):
+def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[str, int], sequences: Dict[str, int], application_rules: str, consensus_rules: str, active_consensus_id: str, pending_updates: List[Dict], votes: List[Dict], scheduled: List[tuple[int, str]], archival: List[str], active_validators: List[str] | None = None, quorum_policy: str | None = None, eligibility_mode: str | None = None, fee_beneficiary: str | None = None, last_transfer_ts: Dict[str, int] | None = None, rule_offers: List[Dict] | None = None, rule_clauses: List[Dict] | None = None, max_rule_txs_per_block: int | None = None, approval_requests: List[Dict] | None = None, approval_slots_active: bool | None = None, retractable_transfers: Dict | None = None, rule_change_requests: List[Dict] | None = None, shared_rule_budget: Dict | None = None, payment_state: Dict | None = None):
     """The row writes, WITHOUT a transaction of its own.
 
     Callers own the transaction. `save_canonical_state_atomically` gives it
@@ -2762,6 +2855,9 @@ def _write_canonical_state_rows(head_hash: str, head_num: int, balances: Dict[st
     if retractable_transfers is not None:
         _write_retractable_rows(retractable_transfers)
 
+    if payment_state is not None:
+        _write_payment_rows(payment_state)
+
     if max_rule_txs_per_block is not None:
         # Governance-activated value; persisted verbatim so a reload
         # reproduces the same per-block budget as a from-genesis replay.
@@ -2932,6 +3028,347 @@ def has_due_retractables(next_height: int, now: int) -> bool:
     except Exception:
         return False
     return row is not None
+
+
+def _write_payment_rows(state: Dict) -> None:
+    """Atomic full replace of payment rules, active slots, open holdings, and resolved commitment."""
+    _db_conn.execute('DELETE FROM payment_rules_v1')
+    for row in state.get('rules') or []:
+        _db_conn.execute(
+            'INSERT INTO payment_rules_v1 '
+            '(rule_hash, owner_pubkey, rule_text, payees_json, sub_rules_json) '
+            'VALUES (?, ?, ?, ?, ?)',
+            (
+                row['rule_hash'],
+                row['owner_pubkey'],
+                row['rule_text'],
+                json.dumps(row.get('payees') or [], separators=(',', ':')),
+                json.dumps(row.get('sub_rules') or [], separators=(',', ':')),
+            ),
+        )
+    _db_conn.execute('DELETE FROM payment_slots_v1')
+    for row in state.get('slots') or []:
+        _db_conn.execute(
+            'INSERT INTO payment_slots_v1 (owner_pubkey, rule_slot, rule_hash) VALUES (?, ?, ?)',
+            (row['owner_pubkey'], row['rule_slot'], row['rule_hash']),
+        )
+    _db_conn.execute('DELETE FROM payment_holdings_v1')
+    for row in state.get('holdings') or []:
+        _db_conn.execute(
+            'INSERT INTO payment_holdings_v1 '
+            '(holding_id, origin_sender, rule_owner, pinned_rule_hash, balance, fee_reserve, '
+            'r0, r1, r2, r3, wake_at_ts, created_at_ts, step_count) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            (
+                row['holding_id'],
+                row['origin_sender'],
+                row['rule_owner'],
+                row['pinned_rule_hash'],
+                int(row['balance']),
+                int(row['fee_reserve']),
+                int(row['r0']),
+                int(row['r1']),
+                int(row['r2']),
+                int(row['r3']),
+                int(row['wake_at_ts']),
+                int(row['created_at_ts']),
+                int(row.get('step_count', 0)),
+            ),
+        )
+    _db_conn.execute('DELETE FROM payment_payee_commitments_v1')
+    for row in state.get('payee_commitments') or []:
+        _db_conn.execute(
+            'INSERT INTO payment_payee_commitments_v1 (payee_pubkey, receipt_count, acc_hex) '
+            'VALUES (?, ?, ?)',
+            (row['payee_pubkey'], int(row['receipt_count']), str(row['acc_hex'])),
+        )
+    _db_conn.execute(
+        'INSERT OR REPLACE INTO chain_state (key, value) VALUES (?, ?)',
+        (
+            'payment_resolved',
+            json.dumps({
+                'count': int(state.get('resolved_count', 0)),
+                'acc': state.get('resolved_acc') or ('00' * 32),
+                'last_block_receipts_root': state.get('last_block_receipts_root') or ('00' * 32),
+            }),
+        ),
+    )
+
+
+def load_payment_state() -> Dict:
+    """Reload persisted payment book snapshot for PaymentBook.restore()."""
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        rule_rows = _db_conn.execute(
+            'SELECT rule_hash, owner_pubkey, rule_text, payees_json, sub_rules_json '
+            'FROM payment_rules_v1 ORDER BY rule_hash'
+        ).fetchall()
+        slot_rows = _db_conn.execute(
+            'SELECT owner_pubkey, rule_slot, rule_hash '
+            'FROM payment_slots_v1 ORDER BY owner_pubkey, rule_slot'
+        ).fetchall()
+        holding_rows = _db_conn.execute(
+            'SELECT holding_id, origin_sender, rule_owner, pinned_rule_hash, balance, fee_reserve, '
+            'r0, r1, r2, r3, wake_at_ts, created_at_ts, step_count '
+            'FROM payment_holdings_v1 ORDER BY holding_id'
+        ).fetchall()
+        payee_rows = _db_conn.execute(
+            'SELECT payee_pubkey, receipt_count, acc_hex '
+            'FROM payment_payee_commitments_v1 ORDER BY payee_pubkey'
+        ).fetchall()
+        raw = _db_conn.execute(
+            "SELECT value FROM chain_state WHERE key = 'payment_resolved'"
+        ).fetchone()
+    count, acc, rroot = 0, '00' * 32, '00' * 32
+    if raw and raw[0]:
+        parsed = json.loads(raw[0])
+        count = int(parsed['count'])
+        acc = str(parsed['acc'])
+        rroot = str(parsed.get('last_block_receipts_root') or ('00' * 32))
+    return {
+        'rules': [
+            {
+                'rule_hash': r[0],
+                'owner_pubkey': r[1],
+                'rule_text': r[2],
+                'payees': json.loads(r[3]),
+                'sub_rules': json.loads(r[4]),
+            }
+            for r in rule_rows
+        ],
+        'slots': [
+            {'owner_pubkey': r[0], 'rule_slot': r[1], 'rule_hash': r[2]}
+            for r in slot_rows
+        ],
+        'holdings': [
+            {
+                'holding_id': r[0],
+                'origin_sender': r[1],
+                'rule_owner': r[2],
+                'pinned_rule_hash': r[3],
+                'balance': int(r[4]),
+                'fee_reserve': int(r[5]),
+                'r0': int(r[6]),
+                'r1': int(r[7]),
+                'r2': int(r[8]),
+                'r3': int(r[9]),
+                'wake_at_ts': int(r[10]),
+                'created_at_ts': int(r[11]),
+                'step_count': int(r[12]),
+            }
+            for r in holding_rows
+        ],
+        'resolved_count': count,
+        'resolved_acc': acc,
+        'payee_commitments': [
+            {'payee_pubkey': r[0], 'receipt_count': int(r[1]), 'acc_hex': str(r[2])}
+            for r in payee_rows
+        ],
+        'last_block_receipts_root': rroot,
+    }
+
+
+def has_due_payment_holdings(now: int) -> bool:
+    """True when at least one open payment holding has 0 < wake_at_ts <= now."""
+    if _db_conn is None:
+        init_db()
+    try:
+        with _db_lock:
+            row = _db_conn.execute(
+                'SELECT 1 FROM payment_holdings_v1 WHERE wake_at_ts > 0 AND wake_at_ts <= ? LIMIT 1',
+                (int(now),),
+            ).fetchone()
+    except Exception:
+        return False
+    return row is not None
+
+
+def record_payment_events(block_hash: str, block_number: int, events) -> None:
+    if not events:
+        return
+    try:
+        if _db_conn is None:
+            init_db()
+        with _db_lock:
+            with _db_conn:
+                _db_conn.executemany(
+                    'INSERT OR IGNORE INTO payment_events '
+                    '(holding_id, block_hash, block_number, event_kind, detail_json) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    [
+                        (
+                            ev['holding_id'],
+                            block_hash,
+                            int(block_number),
+                            ev['event_kind'],
+                            json.dumps(ev.get('detail') or {}, sort_keys=True, separators=(',', ':')),
+                        )
+                        for ev in events
+                    ],
+                )
+    except Exception:
+        logger.exception("could not record payment events")
+
+
+def record_payment_receipts(block_hash: str, block_number: int, receipts) -> None:
+    """Persist canonical committed payout receipts indexed by (block_hash, idx) and (payee, seq)."""
+    if not receipts:
+        return
+    try:
+        if _db_conn is None:
+            init_db()
+        with _db_lock:
+            with _db_conn:
+                _db_conn.executemany(
+                    'INSERT OR REPLACE INTO payment_receipts_v1 '
+                    '(block_hash, block_receipt_idx, block_number, block_timestamp, trigger_kind, '
+                    'holding_id, payer_pubkey, payee_pubkey, rule_owner_pubkey, rule_hash, '
+                    'leg_mode, amount, payee_seq, receipt_hash) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    [
+                        (
+                            block_hash,
+                            idx,
+                            int(rec.get('block_height', block_number)),
+                            int(rec['block_timestamp']),
+                            int(rec['trigger_kind']),
+                            str(rec['holding_id']),
+                            str(rec['payer_pubkey']),
+                            str(rec['payee_pubkey']),
+                            str(rec['rule_owner_pubkey']),
+                            str(rec['rule_hash']),
+                            int(rec['leg_mode']),
+                            int(rec['amount']),
+                            int(rec['payee_seq']),
+                            str(rec['receipt_hash']),
+                        )
+                        for idx, rec in enumerate(receipts)
+                    ],
+                )
+    except Exception:
+        logger.exception("could not record payment receipts")
+
+
+def get_canonical_payment_receipts(
+    payee_pubkey: str,
+    *,
+    since_seq: int = 0,
+    limit: int = 256,
+) -> Dict:
+    """Return committed per-payee completeness anchor + canonical receipts with Merkle inclusion proofs."""
+    from consensus.serialization import (
+        compute_payment_merkle_proof,
+        compute_payment_merkle_root,
+    )
+
+    if _db_conn is None:
+        init_db()
+    lim = max(1, min(int(limit), 1000))
+    start_seq = max(0, int(since_seq))
+    with _db_lock:
+        comm_row = _db_conn.execute(
+            'SELECT receipt_count, acc_hex FROM payment_payee_commitments_v1 WHERE payee_pubkey = ?',
+            (payee_pubkey,),
+        ).fetchone()
+        rows = _db_conn.execute(
+            'SELECT block_hash, block_receipt_idx, block_number, block_timestamp, trigger_kind, '
+            'holding_id, payer_pubkey, payee_pubkey, rule_owner_pubkey, rule_hash, '
+            'leg_mode, amount, payee_seq, receipt_hash '
+            'FROM payment_receipts_v1 '
+            'WHERE payee_pubkey = ? AND payee_seq >= ? '
+            'ORDER BY payee_seq ASC, block_number ASC',
+            (payee_pubkey, start_seq),
+        ).fetchall()
+    committed_count = int(comm_row[0]) if comm_row else 0
+    committed_acc = str(comm_row[1]) if comm_row else ('00' * 32)
+
+    canonical_rows = []
+    seen_seqs = set()
+    block_hashes_needed = set()
+    for r in rows:
+        bh, ridx, bnum = r[0], int(r[1]), int(r[2])
+        pseq = int(r[12])
+        if pseq >= committed_count or pseq in seen_seqs:
+            continue
+        canonical, _ = get_canonical_confirmation(bh, bnum)
+        if not canonical:
+            continue
+        seen_seqs.add(pseq)
+        canonical_rows.append(r)
+        block_hashes_needed.add(bh)
+        if len(canonical_rows) >= lim:
+            break
+
+    block_hash_lists: Dict[str, List[bytes]] = {}
+    if block_hashes_needed:
+        with _db_lock:
+            for bh in block_hashes_needed:
+                brows = _db_conn.execute(
+                    'SELECT receipt_hash FROM payment_receipts_v1 '
+                    'WHERE block_hash = ? ORDER BY block_receipt_idx ASC',
+                    (bh,),
+                ).fetchall()
+                block_hash_lists[bh] = [bytes.fromhex(x[0]) for x in brows]
+
+    out_receipts = []
+    for r in canonical_rows:
+        bh, ridx = r[0], int(r[1])
+        all_h = block_hash_lists.get(bh, [])
+        broot = compute_payment_merkle_root(all_h).hex() if all_h else ('00' * 32)
+        proof = (
+            compute_payment_merkle_proof(all_h, ridx)
+            if (0 <= ridx < len(all_h))
+            else []
+        )
+        out_receipts.append({
+            'block_hash': bh,
+            'block_receipt_idx': ridx,
+            'block_height': int(r[2]),
+            'block_timestamp': int(r[3]),
+            'trigger_kind': int(r[4]),
+            'holding_id': r[5],
+            'payer_pubkey': r[6],
+            'payee_pubkey': r[7],
+            'rule_owner_pubkey': r[8],
+            'rule_hash': r[9],
+            'leg_mode': int(r[10]),
+            'amount': int(r[11]),
+            'payee_seq': int(r[12]),
+            'receipt_hash': r[13],
+            'block_receipts_root': broot,
+            'merkle_proof': proof,
+        })
+    return {
+        'payee_pubkey': payee_pubkey,
+        'committed_count': committed_count,
+        'committed_acc': committed_acc,
+        'since_seq': start_seq,
+        'returned_count': len(out_receipts),
+        'receipts': out_receipts,
+    }
+
+
+def get_canonical_payment_events(holding_id: str) -> List[Dict]:
+    if _db_conn is None:
+        init_db()
+    with _db_lock:
+        rows = _db_conn.execute(
+            'SELECT block_hash, block_number, event_kind, detail_json FROM payment_events '
+            'WHERE holding_id = ? ORDER BY block_number ASC',
+            (holding_id,),
+        ).fetchall()
+    out = []
+    for block_hash, block_number, event_kind, detail_json in rows:
+        canonical, _ = get_canonical_confirmation(block_hash, int(block_number))
+        if canonical:
+            out.append({
+                'block_hash': block_hash,
+                'block_number': int(block_number),
+                'event_kind': event_kind,
+                'detail': json.loads(detail_json or '{}'),
+            })
+    return out
 
 
 def load_approval_requests() -> List[Dict]:

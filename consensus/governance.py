@@ -8,6 +8,7 @@ from consensus.rule_fragment import MAX_WIDTH
 from consensus.serialization import compute_update_id
 from consensus.rule_offers import RuleOfferLifecycleManager
 from consensus.retractable import RetractableBook
+from consensus.payment_rules import PaymentBook
 
 logger = logging.getLogger(__name__)
 from consensus.approvals import (
@@ -258,6 +259,7 @@ def build_mechanism_metadata(
     shared_rule_limits: SharedRuleLimits = DEFAULT_SHARED_RULE_LIMITS,
     shared_rule_count: int = 0,
     shared_rule_nodes: int = 0,
+    payments_root: str = "",
 ) -> dict:
     """The `mechanism_specific_metadata` dict bound into the consensus meta hash.
 
@@ -308,6 +310,8 @@ def build_mechanism_metadata(
     mech["shared_rule_limits"] = asdict(shared_rule_limits)
     mech["shared_rule_count"] = shared_rule_count
     mech["shared_rule_nodes"] = shared_rule_nodes
+    if payments_root:
+        mech["payments_root"] = payments_root
     return mech
 
 
@@ -520,6 +524,7 @@ class ConsensusLifecycleManager:
         # Co-signature approvals. A FIELD for the same reason rule_offers is.
         self.approval_requests = ApprovalRequestLifecycleManager()
         self.retractable_transfers = RetractableBook()
+        self.payments = PaymentBook()
         # ONE-WAY activation, held in consensus state rather than as a module
         # global: block apply deep-copies this manager per candidate block
         # (engine.py:511), so a global would leak across candidate simulation,
@@ -618,6 +623,7 @@ class ConsensusLifecycleManager:
             shared_rule_limits=self.shared_rule_limits,
             shared_rule_count=self.shared_rule_count,
             shared_rule_nodes=self.shared_rule_nodes,
+            payments_root=("" if self.payments.is_empty() else self.payments.root().hex()),
         )
         return compute_consensus_meta_hash(
             host_contract={},
