@@ -112,6 +112,12 @@ def _rule_outcome_fields(
             "rule_outcome": rec.get("rule_outcome"),
             "receipt_logs": rec.get("receipt_logs") or [],
         }
+        if rec.get("proposer_pubkey") is not None:
+            out["proposer_pubkey"] = rec.get("proposer_pubkey")
+        if rec.get("foreign_builder") is not None:
+            out["foreign_builder"] = bool(rec.get("foreign_builder"))
+        if rec.get("provenance_leaf_digest"):
+            out["provenance_leaf_digest"] = rec.get("provenance_leaf_digest")
         if rec.get("reject_reason"):
             out["reject_reason"] = rec["reject_reason"]
         if rec.get("apply_outcome") == "rejected_at_apply":

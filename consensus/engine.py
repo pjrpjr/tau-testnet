@@ -1131,6 +1131,7 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
         # wrapped so a fault here can NEVER alter a verdict or fail a block).
         rule_view_observation = None
         try:
+            import hashlib as _obs_hl
             import tau_rule_view
             rule_view_observation = tau_rule_view.extract_block_observation(
                 block=block,
@@ -1142,6 +1143,9 @@ class TauConsensusEngine(TauEngine, ConsensusEngine):
                     getattr(lm, "rule_offers", None), "accepted_clauses", None
                 ),
                 newly_active=newly_active,
+                state_hash=state_hash,
+                canonical_rules_sha256=_obs_hl.sha256(next_app_rules.encode("utf-8")).hexdigest(),
+                proposer_pubkey=(getattr(block.header, "proposer_pubkey", "") or "").lower() or None,
             )
         except Exception as _obs_exc:
             logger.warning(

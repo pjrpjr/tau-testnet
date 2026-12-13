@@ -1654,8 +1654,30 @@ def _replay_chain(start_block, path_hashes):
 
     return RebuildResult(ok=True, stopped_at_block=last_block_number)
 
+def _reconcile_rule_view_watermark() -> None:
+    """Reconcile sidecar watermark against committed canonical path after a full rebuild."""
+    try:
+        import db as _db
+        import tau_rule_view
+        head = _db.get_canonical_head_block()
+        if not head:
+            return
+        genesis_hash = _db.get_genesis_hash()
+        path = _db.get_chain_path(head["block_hash"], genesis_hash)
+        if path and genesis_hash and path[0] == genesis_hash:
+            meta_pairs = [(idx, bh) for idx, bh in enumerate(path)]
+        else:
+            meta_pairs = [(idx, bh) for idx, bh in enumerate(path, start=1)]
+        tau_rule_view.service().store.reconcile_canonical_watermark(meta_pairs)
+    except Exception:
+        logger.warning("Rule-view watermark reconcile fault (non-fatal)", exc_info=True)
+
+
 def rebuild_state_from_blockchain(start_block=0) -> RebuildResult:
-    return _rebuild_state_from_blockchain_internal(start_block)
+    res = _rebuild_state_from_blockchain_internal(start_block)
+    if res is not None and res.ok:
+        _reconcile_rule_view_watermark()
+    return res
 
 def _hex_bytes(h: str) -> bytes:
     return bytes.fromhex(h)

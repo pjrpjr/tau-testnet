@@ -24,6 +24,7 @@ Architectural invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -40,6 +41,271 @@ MAX_CACHE_ROWS = 64
 MAX_RECEIPT_LOGS = 32
 MAX_RECEIPT_LOG_BYTES = 4096
 SNAPSHOT_STRIDE = 256
+
+GENESIS_PARENT_COVERAGE_ROOT = "0" * 64
+EMPTY_MERKLE_ROOT = hashlib.sha256(b"tau_rule_view_merkle_empty_v1:").hexdigest()
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical_json(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def canonical_outcome_provenance(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Build the canonical provenance object bound into the apply-time Merkle tree.
+
+    Every field is a pure deterministic function of the canonical block and
+    consensus `apply_block` verdict — identical on proposer, syncing peers,
+    restarts, reorgs, and shadow recovery.
+    """
+    sender = (str(row.get("sender_pubkey") or row.get("owner") or "").strip().lower()) or None
+    proposer = (str(row.get("proposer_pubkey") or "").strip().lower()) or None
+    if row.get("foreign_builder") is not None:
+        foreign = bool(row.get("foreign_builder"))
+    else:
+        foreign = bool(proposer and sender and proposer != sender)
+    rtext = row.get("rule_text")
+    rtext_sha = (
+        row.get("rule_text_sha256")
+        if row.get("rule_text_sha256") is not None
+        else (_sha256_hex(str(rtext).encode("utf-8")) if rtext is not None else None)
+    )
+    return {
+        "v": 1,
+        "block_hash": str(row.get("block_hash") or ""),
+        "block_number": int(row.get("block_number") or 0),
+        "tx_hash": str(row.get("tx_hash") or "").lower(),
+        "tx_index": int(row.get("tx_index") or 0),
+        "sender_pubkey": sender,
+        "tx_type": str(row.get("tx_type") or "user_tx"),
+        "apply_outcome": str(row.get("apply_outcome") or "applied"),
+        "rule_outcome": row.get("rule_outcome"),
+        "reject_reason": row.get("reject_reason"),
+        "rule_text_sha256": rtext_sha,
+        "proposer_pubkey": proposer,
+        "foreign_builder": foreign,
+    }
+
+
+def compute_outcome_leaf_digest(row: Dict[str, Any]) -> str:
+    """Domain-separated SHA-256 leaf digest over canonical provenance fields."""
+    prov = canonical_outcome_provenance(row)
+    return _sha256_hex(b"tau_rule_view_leaf_v1:" + _canonical_json(prov))
+
+
+def build_merkle_tree(leaf_digests: Sequence[str]) -> Tuple[str, List[List[str]]]:
+    """Single-pass O(N) binary SHA-256 Merkle tree (domain-separated internal nodes).
+
+    Sharing the returned `levels` across all per-unit proofs keeps proof
+    generation O(N log N) total instead of O(N^2).
+    """
+    leaves = [str(d) for d in leaf_digests]
+    if not leaves:
+        return EMPTY_MERKLE_ROOT, []
+    levels: List[List[str]] = [leaves]
+    cur = leaves
+    while len(cur) > 1:
+        nxt: List[str] = []
+        for idx in range(0, len(cur), 2):
+            left = cur[idx]
+            right = cur[idx + 1] if (idx + 1) < len(cur) else left
+            nxt.append(_sha256_hex(f"tau_rule_view_merkle_node_v1:{left}:{right}".encode("ascii")))
+        levels.append(nxt)
+        cur = nxt
+    return cur[0], levels
+
+
+def merkle_proof_from_levels(levels: Sequence[Sequence[str]], index: int) -> List[List[str]]:
+    """Extract a Merkle inclusion proof (`[['L'|'R', sibling_hex], ...]`) from shared levels."""
+    if not levels or index < 0 or index >= len(levels[0]):
+        return []
+    proof: List[List[str]] = []
+    pos = index
+    for lvl in levels[:-1]:
+        if pos % 2 == 0:
+            sib = lvl[pos + 1] if (pos + 1) < len(lvl) else lvl[pos]
+            proof.append(["R", sib])
+        else:
+            sib = lvl[pos - 1]
+            proof.append(["L", sib])
+        pos //= 2
+    return proof
+
+
+def verify_merkle_proof(
+    leaf_digest: str,
+    siblings: Sequence[Sequence[str]],
+    expected_root: str,
+) -> bool:
+    """Verify a Merkle inclusion proof against `expected_root`."""
+    cur = str(leaf_digest)
+    for step in siblings:
+        if not isinstance(step, (list, tuple)) or len(step) != 2:
+            return False
+        side, sib = str(step[0]), str(step[1])
+        if side == "L":
+            cur = _sha256_hex(f"tau_rule_view_merkle_node_v1:{sib}:{cur}".encode("ascii"))
+        elif side == "R":
+            cur = _sha256_hex(f"tau_rule_view_merkle_node_v1:{cur}:{sib}".encode("ascii"))
+        else:
+            return False
+    return cur == str(expected_root)
+
+
+def compute_coverage_root(
+    *,
+    parent_coverage_root: str,
+    block_hash: str,
+    block_number: int,
+    state_hash: str,
+    canonical_rules_sha256: str,
+    clause_registry_root: str,
+    block_outcomes_merkle_root: str,
+    block_outcome_count: int,
+    cumulative_outcomes_root: str,
+    total_outcome_count: int,
+) -> str:
+    """Deterministic apply-time hash-chained coverage root `R_H`.
+
+    Binds the entire canonical block lineage, consensus `state_hash`,
+    `canonical_rules_sha256`, Plane 1 `clause_registry_root`, per-block outcomes
+    Merkle root, and cumulative canonical outcomes Merkle root.
+    """
+    payload = {
+        "v": 1,
+        "parent_coverage_root": str(parent_coverage_root),
+        "block_hash": str(block_hash),
+        "block_number": int(block_number),
+        "state_hash": str(state_hash),
+        "canonical_rules_sha256": str(canonical_rules_sha256),
+        "clause_registry_root": str(clause_registry_root),
+        "block_outcomes_merkle_root": str(block_outcomes_merkle_root),
+        "block_outcome_count": int(block_outcome_count),
+        "cumulative_outcomes_root": str(cumulative_outcomes_root),
+        "total_outcome_count": int(total_outcome_count),
+    }
+    return _sha256_hex(b"tau_rule_view_coverage_v1:" + _canonical_json(payload))
+
+
+def verify_coverage_response(
+    resp: Dict[str, Any],
+    *,
+    expected_coverage_root: Optional[str] = None,
+    expected_cumulative_root: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
+    """Standalone client-side verifier for `getactiverules` coverage & inclusion proofs.
+
+    Detects:
+    - silent row omission (against apply-time anchored `coverage_root` / `cumulative_outcomes_root`),
+    - any tampered provenance field (owner, tx_hash, block_hash, outcome, reject_reason, rule_text, proposer),
+    - spliced evidence from another occurrence/fork (e.g. repeat spliced into common row),
+    - cross-height or cross-fork proof replay,
+    - incomplete or mismatched chain anchor coverage.
+    """
+    cov = resp.get("coverage")
+    if not isinstance(cov, dict):
+        return False, "missing_coverage_block"
+    if cov.get("status") != "complete" or not cov.get("anchor_verified"):
+        return False, f"coverage_not_complete:{cov.get('status')}"
+
+    chain = resp.get("chain") or {}
+    q_hash = chain.get("queried_block_hash")
+    q_num = chain.get("queried_block_number")
+    if cov.get("block_hash") != q_hash or int(cov.get("block_number", -1)) != int(q_num if q_num is not None else -2):
+        return False, "coverage_block_mismatch"
+
+    recomputed_cov = compute_coverage_root(
+        parent_coverage_root=str(cov.get("parent_coverage_root") or ""),
+        block_hash=str(cov.get("block_hash") or ""),
+        block_number=int(cov.get("block_number") or 0),
+        state_hash=str(cov.get("state_hash") or ""),
+        canonical_rules_sha256=str(cov.get("canonical_rules_sha256") or ""),
+        clause_registry_root=str(cov.get("clause_registry_root") or ""),
+        block_outcomes_merkle_root=str(cov.get("block_outcomes_merkle_root") or ""),
+        block_outcome_count=int(cov.get("block_outcome_count") or 0),
+        cumulative_outcomes_root=str(cov.get("cumulative_outcomes_root") or ""),
+        total_outcome_count=int(cov.get("total_outcome_count") or 0),
+    )
+    if recomputed_cov != cov.get("coverage_root"):
+        return False, "coverage_root_recompute_mismatch"
+    if expected_coverage_root is not None and cov.get("coverage_root") != expected_coverage_root:
+        return False, "anchored_coverage_root_mismatch"
+
+    cum_root = str(cov.get("cumulative_outcomes_root") or "")
+    if expected_cumulative_root is not None and cum_root != expected_cumulative_root:
+        return False, "anchored_cumulative_root_mismatch"
+
+    total_expected = int(cov.get("total_outcome_count") or 0)
+
+    def _verify_row(row: Dict[str, Any], kind: str) -> Tuple[bool, Optional[str]]:
+        prov = row.get("provenance")
+        proof = row.get("inclusion_proof")
+        leaf = row.get("provenance_leaf_digest")
+        if not isinstance(prov, dict) or not isinstance(proof, dict) or not leaf:
+            return False, f"missing_proof_on_{kind}"
+        # Cross-check displayed fields match committed provenance fields!
+        if str(prov.get("tx_hash") or "").lower() != str(row.get("tx_hash") or "").lower():
+            return False, f"tx_hash_provenance_mismatch:{kind}"
+        if str(prov.get("block_hash") or "") != str(row.get("block_hash") or ""):
+            return False, f"block_hash_provenance_mismatch:{kind}"
+        if int(prov.get("block_number") or -1) != int(row.get("block_number") if row.get("block_number") is not None else -2):
+            return False, f"block_number_provenance_mismatch:{kind}"
+        row_owner = (str(row.get("owner") or "").strip().lower()) or None
+        if prov.get("sender_pubkey") != row_owner:
+            return False, f"owner_provenance_mismatch:{kind}"
+        if row.get("rule_text") is not None:
+            if _sha256_hex(str(row["rule_text"]).encode("utf-8")) != prov.get("rule_text_sha256"):
+                return False, f"rule_text_provenance_mismatch:{kind}"
+        if kind == "rejected_at_apply":
+            if prov.get("apply_outcome") != "rejected_at_apply":
+                return False, "rejected_apply_outcome_mismatch"
+            if prov.get("reject_reason") != row.get("reason"):
+                return False, "rejected_reason_provenance_mismatch"
+        recomputed_leaf = compute_outcome_leaf_digest(prov)
+        if recomputed_leaf != leaf:
+            return False, f"leaf_digest_mismatch:{kind}"
+        if proof.get("root") != cum_root:
+            return False, f"proof_root_mismatch:{kind}"
+        if int(proof.get("leaf_count") or -1) != total_expected:
+            return False, f"proof_leaf_count_mismatch:{kind}"
+        if not verify_merkle_proof(recomputed_leaf, proof.get("siblings") or [], cum_root):
+            return False, f"merkle_proof_invalid:{kind}"
+        return True, None
+
+    verified_by_index: Dict[int, str] = {}
+    for u in (resp.get("shared_units") or []):
+        if u.get("tx_hash") is None:
+            continue
+        ok, err = _verify_row(u, "shared_unit")
+        if not ok:
+            return False, err
+        idx = int(u["inclusion_proof"]["leaf_index"])
+        verified_by_index[idx] = str(u["provenance_leaf_digest"])
+
+    for r in (resp.get("rejected_at_apply") or []):
+        ok, err = _verify_row(r, "rejected_at_apply")
+        if not ok:
+            return False, err
+        idx = int(r["inclusion_proof"]["leaf_index"])
+        verified_by_index[idx] = str(r["provenance_leaf_digest"])
+
+    # If the response includes canonical_outcome_leaves (unfiltered non-paginated snapshot),
+    # verify full-set completeness directly against `cumulative_outcomes_root`!
+    if "canonical_outcome_leaves" in cov and cov["canonical_outcome_leaves"] is not None:
+        served_leaves = list(cov["canonical_outcome_leaves"])
+        if len(served_leaves) != total_expected:
+            return False, "omission_detected:leaf_count_mismatch"
+        rebuilt_root, _ = build_merkle_tree(served_leaves)
+        if rebuilt_root != cum_root:
+            return False, "omission_detected:cumulative_root_mismatch"
+        for idx, lf in verified_by_index.items():
+            if idx < 0 or idx >= len(served_leaves) or served_leaves[idx] != lf:
+                return False, "omission_detected:leaf_index_mismatch"
+
+    return True, None
 
 
 def sidecar_db_path(node_db_path: Optional[str] = None) -> str:
@@ -147,9 +413,47 @@ class RuleViewStore:
                         reject_reason TEXT,
                         journal_seq INTEGER,
                         receipt_logs_json TEXT NOT NULL,
+                        proposer_pubkey TEXT,
+                        foreign_builder INTEGER,
+                        leaf_digest TEXT,
                         PRIMARY KEY (tx_hash, block_hash)
                     )
                     """
+                )
+                # Schema upgrade guard for existing v3 sidecar DB files
+                existing_cols = {
+                    r[1] for r in conn.execute("PRAGMA table_info(rule_view_outcomes_v1)").fetchall()
+                }
+                for col_name, col_type in (
+                    ("proposer_pubkey", "TEXT"),
+                    ("foreign_builder", "INTEGER"),
+                    ("leaf_digest", "TEXT"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            f"ALTER TABLE rule_view_outcomes_v1 ADD COLUMN {col_name} {col_type}"
+                        )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS coverage_anchors_v1 (
+                        block_hash TEXT PRIMARY KEY,
+                        block_number INTEGER NOT NULL,
+                        parent_hash TEXT NOT NULL,
+                        state_hash TEXT NOT NULL,
+                        canonical_rules_sha256 TEXT NOT NULL,
+                        clause_registry_root TEXT NOT NULL,
+                        proposer_pubkey TEXT,
+                        parent_coverage_root TEXT NOT NULL,
+                        block_outcomes_merkle_root TEXT NOT NULL,
+                        block_outcome_count INTEGER NOT NULL,
+                        cumulative_outcomes_root TEXT NOT NULL,
+                        total_outcome_count INTEGER NOT NULL,
+                        coverage_root TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_cov_height ON coverage_anchors_v1 (block_number)"
                 )
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_rvo_block ON rule_view_outcomes_v1 (block_number, block_hash)"
@@ -348,11 +652,15 @@ class RuleViewStore:
         allow_snapshot_write: bool = True,
         force_advance_watermark: bool = False,
         explicit_post_clauses: Optional[Dict[Tuple[str, int], str]] = None,
+        is_rebuild: bool = False,
     ) -> None:
         tx_outcomes = observation.get("tx_outcomes") or []
         clause_deltas = observation.get("clause_deltas") or []
         prev_root = str(observation.get("prev_clause_root") or "")
         post_root = str(observation.get("post_clause_root") or "")
+        state_hash = str(observation.get("state_hash") or "")
+        canonical_rules_sha256 = str(observation.get("canonical_rules_sha256") or "")
+        block_proposer = (str(observation.get("proposer_pubkey") or "").strip().lower()) or None
 
         # Idempotent per block_hash: clear any prior partial rows for this hash.
         conn.execute(
@@ -364,21 +672,50 @@ class RuleViewStore:
             (block_hash,),
         )
 
+        block_leaf_pairs: List[Tuple[int, str, str]] = []
         for row in tx_outcomes:
+            row_proposer = (
+                str(row.get("proposer_pubkey") or block_proposer or "").strip().lower()
+            ) or None
+            row_sender = (str(row.get("sender_pubkey") or "").strip().lower()) or None
+            if row.get("foreign_builder") is not None:
+                row_foreign = 1 if bool(row.get("foreign_builder")) else 0
+            else:
+                row_foreign = 1 if (row_proposer and row_sender and row_proposer != row_sender) else 0
+            tx_h = str(row.get("tx_hash") or "").lower()
+            tx_idx = int(row.get("tx_index", 0))
+            leaf_digest = compute_outcome_leaf_digest(
+                {
+                    "block_hash": block_hash,
+                    "block_number": int(block_number),
+                    "tx_hash": tx_h,
+                    "tx_index": tx_idx,
+                    "sender_pubkey": row_sender,
+                    "tx_type": row.get("tx_type"),
+                    "rule_text": row.get("rule_text"),
+                    "apply_outcome": str(row.get("apply_outcome") or "applied"),
+                    "rule_outcome": row.get("rule_outcome"),
+                    "reject_reason": row.get("reject_reason"),
+                    "proposer_pubkey": row_proposer,
+                    "foreign_builder": bool(row_foreign),
+                }
+            )
+            block_leaf_pairs.append((tx_idx, tx_h, leaf_digest))
             conn.execute(
                 """
                 INSERT OR REPLACE INTO rule_view_outcomes_v1 (
                     tx_hash, block_hash, block_number, tx_index,
                     sender_pubkey, tx_type, rule_text, apply_outcome,
-                    rule_outcome, reject_reason, journal_seq, receipt_logs_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    rule_outcome, reject_reason, journal_seq, receipt_logs_json,
+                    proposer_pubkey, foreign_builder, leaf_digest
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    str(row.get("tx_hash") or "").lower(),
+                    tx_h,
                     block_hash,
                     int(block_number),
-                    int(row.get("tx_index", 0)),
-                    row.get("sender_pubkey"),
+                    tx_idx,
+                    row_sender,
                     row.get("tx_type"),
                     row.get("rule_text"),
                     str(row.get("apply_outcome") or "applied"),
@@ -386,8 +723,15 @@ class RuleViewStore:
                     row.get("reject_reason"),
                     row.get("journal_seq"),
                     json.dumps(_bounded_logs(row.get("receipt_logs"))),
+                    row_proposer,
+                    row_foreign,
+                    leaf_digest,
                 ),
             )
+
+        block_leaf_pairs.sort(key=lambda item: (item[0], item[1]))
+        block_leaves = [item[2] for item in block_leaf_pairs]
+        block_outcomes_root, _ = build_merkle_tree(block_leaves)
 
         for delta in clause_deltas:
             conn.execute(
@@ -426,6 +770,127 @@ class RuleViewStore:
                     post_root,
                 ),
             )
+
+        # Deterministic apply-time hash-chained coverage anchor (`coverage_anchors_v1`)
+        # for blocks >= 1. Block 1 always anchors to `GENESIS_PARENT_COVERAGE_ROOT`
+        # so live mining, peer sync, reorgs, and shadow recovery produce byte-identical R_H.
+        if int(block_number) >= 1:
+            if int(block_number) == 1:
+                parent_cov_root = GENESIS_PARENT_COVERAGE_ROOT
+                parent_cum_root = EMPTY_MERKLE_ROOT
+                parent_total = 0
+                has_parent_anchor = True
+            else:
+                prow = conn.execute(
+                    """
+                    SELECT coverage_root, cumulative_outcomes_root, total_outcome_count
+                    FROM coverage_anchors_v1
+                    WHERE block_hash = ?
+                    LIMIT 1
+                    """,
+                    (parent_hash,),
+                ).fetchone()
+                if prow is not None:
+                    parent_cov_root = str(prow[0])
+                    parent_cum_root = str(prow[1])
+                    parent_total = int(prow[2])
+                    has_parent_anchor = True
+                else:
+                    parent_cov_root = GENESIS_PARENT_COVERAGE_ROOT
+                    parent_cum_root = EMPTY_MERKLE_ROOT
+                    parent_total = 0
+                    has_parent_anchor = False
+
+            if not block_leaves and has_parent_anchor:
+                # O(1) fast path for transfer-only blocks!
+                cum_root = parent_cum_root
+                total_outcomes = parent_total
+            else:
+                # Fork-safe ancestor walk strictly along `parent_hash` links in `coverage_anchors_v1`
+                # so orphaned forks can NEVER leak into cumulative Merkle roots.
+                ancestor_outcome_hashes: List[str] = []
+                if block_leaves:
+                    ancestor_outcome_hashes.append(block_hash)
+                cur_parent = parent_hash
+                cur_h = int(block_number) - 1
+                while cur_h >= 1 and cur_parent:
+                    arow = conn.execute(
+                        """
+                        SELECT parent_hash, block_number, block_outcome_count
+                        FROM coverage_anchors_v1
+                        WHERE block_hash = ?
+                        LIMIT 1
+                        """,
+                        (cur_parent,),
+                    ).fetchone()
+                    if arow is None:
+                        break
+                    if int(arow[2]) > 0:
+                        ancestor_outcome_hashes.append(cur_parent)
+                    cur_h = int(arow[1]) - 1
+                    cur_parent = str(arow[0])
+
+                if ancestor_outcome_hashes:
+                    placeholders = ",".join("?" for _ in ancestor_outcome_hashes)
+                    leaf_rows = conn.execute(
+                        f"""
+                        SELECT leaf_digest
+                        FROM rule_view_outcomes_v1
+                        WHERE block_hash IN ({placeholders})
+                        ORDER BY block_number ASC, tx_index ASC, tx_hash ASC
+                        """,
+                        tuple(ancestor_outcome_hashes),
+                    ).fetchall()
+                    all_leaves = [str(r[0]) for r in leaf_rows if r[0]]
+                else:
+                    all_leaves = []
+                cum_root, _ = build_merkle_tree(all_leaves)
+                total_outcomes = len(all_leaves)
+
+            cov_root = compute_coverage_root(
+                parent_coverage_root=parent_cov_root,
+                block_hash=block_hash,
+                block_number=int(block_number),
+                state_hash=state_hash,
+                canonical_rules_sha256=canonical_rules_sha256,
+                clause_registry_root=post_root,
+                block_outcomes_merkle_root=block_outcomes_root,
+                block_outcome_count=len(block_leaves),
+                cumulative_outcomes_root=cum_root,
+                total_outcome_count=total_outcomes,
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO coverage_anchors_v1 (
+                    block_hash, block_number, parent_hash, state_hash,
+                    canonical_rules_sha256, clause_registry_root, proposer_pubkey,
+                    parent_coverage_root, block_outcomes_merkle_root,
+                    block_outcome_count, cumulative_outcomes_root,
+                    total_outcome_count, coverage_root
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    block_hash,
+                    int(block_number),
+                    parent_hash,
+                    state_hash,
+                    canonical_rules_sha256,
+                    post_root,
+                    block_proposer,
+                    parent_cov_root,
+                    block_outcomes_root,
+                    len(block_leaves),
+                    cum_root,
+                    total_outcomes,
+                    cov_root,
+                ),
+            )
+
+        # During an in-flight rebuild/reorg (`is_rebuild=True`), persist only the
+        # immutable per-block rows above and leave the live canonical watermark
+        # untouched until `reconcile_canonical_watermark` commits the winning branch.
+        if is_rebuild and not force_advance_watermark:
+            return
 
         cur_min = self._meta_int_locked(conn, "min_clause_height")
         if cur_min is None:
@@ -627,6 +1092,7 @@ class RuleViewStore:
         block_number: int,
         parent_hash: str,
         observation: Dict[str, Any],
+        is_rebuild: bool = False,
     ) -> bool:
         """Best-effort post-commit write of tx outcomes & clause deltas into `view.db`.
 
@@ -647,6 +1113,7 @@ class RuleViewStore:
                         observation=observation,
                         allow_snapshot_write=True,
                         force_advance_watermark=False,
+                        is_rebuild=is_rebuild,
                     )
                     self._last_error = None
                 return True
@@ -663,6 +1130,334 @@ class RuleViewStore:
                 exc,
             )
             return False
+
+    def reconcile_canonical_watermark(
+        self,
+        canonical_blocks_meta: Sequence[Tuple[int, str]],
+    ) -> Dict[str, Any]:
+        """Reconcile `synced_height` / `dirty_from_height` strictly against the
+        committed canonical block path after a reorg or full startup rebuild.
+
+        Walks heights `1..head` and advances `synced_height` ONLY while every
+        canonical block hash has a persisted `coverage_anchors_v1` (or
+        `clause_checkpoints_v1`) row; any gap sets `dirty_from_height` to the
+        exact first missing height so reads fail closed until recovered.
+        """
+        ordered = sorted(
+            ((int(h), str(bh)) for h, bh in canonical_blocks_meta if int(h) >= 1),
+            key=lambda item: item[0],
+        )
+        with self._lock:
+            conn = self._connect()
+            if not ordered:
+                return self.get_sync_status(canonical_head_height=0)
+            highest_contig_h = 0
+            highest_contig_hash = ""
+            first_missing_h: Optional[int] = None
+            for h, bh in ordered:
+                has_anchor = conn.execute(
+                    "SELECT 1 FROM coverage_anchors_v1 WHERE block_hash = ? LIMIT 1",
+                    (bh,),
+                ).fetchone()
+                has_cp = conn.execute(
+                    "SELECT 1 FROM clause_checkpoints_v1 WHERE block_hash = ? LIMIT 1",
+                    (bh,),
+                ).fetchone()
+                if has_anchor is not None or has_cp is not None:
+                    if first_missing_h is None:
+                        highest_contig_h = h
+                        highest_contig_hash = bh
+                else:
+                    if first_missing_h is None:
+                        first_missing_h = h
+            with conn:
+                self._set_meta(conn, "synced_height", highest_contig_h)
+                self._set_meta(conn, "synced_block_hash", highest_contig_hash)
+                if first_missing_h is None:
+                    self._set_meta(conn, "dirty_from_height", "")
+                    self._in_memory_dirty_from = None
+                    cur_min = self._meta_int_locked(conn, "min_clause_height")
+                    if cur_min is None or cur_min > 0:
+                        self._set_meta(conn, "min_clause_height", 0)
+                else:
+                    self._set_meta(conn, "dirty_from_height", first_missing_h)
+                    self._in_memory_dirty_from = first_missing_h
+            return self.get_sync_status(canonical_head_height=ordered[-1][0])
+
+    def build_verified_coverage_bundle(
+        self,
+        *,
+        canonical_blocks: Sequence[Dict[str, Any]],
+        queried_height: int,
+        include_leaf_list: bool = False,
+    ) -> Dict[str, Any]:
+        """Verify apply-time anchored coverage chain `1..queried_height` against
+        canonical block headers and construct shared-tree Merkle inclusion proofs
+        in ONE O(N) pass.
+
+        Returns fail-closed status (`incomplete` with named `missing_blocks`, or
+        `authoritative_mismatch` with explicit reason) on any gap or tamper.
+        """
+        canon_upto = sorted(
+            (b for b in canonical_blocks if 1 <= int(b["header"]["block_number"]) <= int(queried_height)),
+            key=lambda b: int(b["header"]["block_number"]),
+        )
+        if int(queried_height) <= 0 or not canon_upto:
+            genesis = next((b for b in canonical_blocks if int(b["header"]["block_number"]) == 0), None)
+            g_hash = genesis["block_hash"] if genesis else ""
+            g_state = (genesis.get("header") or {}).get("state_hash", "") if genesis else ""
+            g_cov = compute_coverage_root(
+                parent_coverage_root=GENESIS_PARENT_COVERAGE_ROOT,
+                block_hash=g_hash,
+                block_number=0,
+                state_hash=g_state,
+                canonical_rules_sha256=_sha256_hex(b""),
+                clause_registry_root=ClauseRegistry().root().hex(),
+                block_outcomes_merkle_root=EMPTY_MERKLE_ROOT,
+                block_outcome_count=0,
+                cumulative_outcomes_root=EMPTY_MERKLE_ROOT,
+                total_outcome_count=0,
+            )
+            return {
+                "status": "complete",
+                "anchor_verified": True,
+                "block_hash": g_hash,
+                "block_number": 0,
+                "state_hash": g_state,
+                "parent_coverage_root": GENESIS_PARENT_COVERAGE_ROOT,
+                "canonical_rules_sha256": _sha256_hex(b""),
+                "clause_registry_root": ClauseRegistry().root().hex(),
+                "block_outcomes_merkle_root": EMPTY_MERKLE_ROOT,
+                "block_outcome_count": 0,
+                "cumulative_outcomes_root": EMPTY_MERKLE_ROOT,
+                "total_outcome_count": 0,
+                "coverage_root": g_cov,
+                "missing_blocks": [],
+                "canonical_outcome_leaves": [] if include_leaf_list else None,
+                "_proofs_by_key": {},
+            }
+
+        with self._lock:
+            conn = self._connect()
+            missing: List[Dict[str, Any]] = []
+            anchors_by_hash: Dict[str, Tuple[Any, ...]] = {}
+            for blk in canon_upto:
+                bh = str(blk["block_hash"])
+                bn = int(blk["header"]["block_number"])
+                row = conn.execute(
+                    """
+                    SELECT block_hash, block_number, parent_hash, state_hash,
+                           canonical_rules_sha256, clause_registry_root, proposer_pubkey,
+                           parent_coverage_root, block_outcomes_merkle_root,
+                           block_outcome_count, cumulative_outcomes_root,
+                           total_outcome_count, coverage_root
+                    FROM coverage_anchors_v1
+                    WHERE block_hash = ?
+                    LIMIT 1
+                    """,
+                    (bh,),
+                ).fetchone()
+                if row is None:
+                    missing.append({"block_number": bn, "block_hash": bh})
+                else:
+                    anchors_by_hash[bh] = row
+
+            target_blk = canon_upto[-1]
+            target_bh = str(target_blk["block_hash"])
+            target_bn = int(target_blk["header"]["block_number"])
+
+            if missing:
+                return {
+                    "status": "incomplete",
+                    "anchor_verified": False,
+                    "reason": "missing_coverage_anchors",
+                    "block_hash": target_bh,
+                    "block_number": target_bn,
+                    "missing_blocks": missing,
+                    "coverage_root": None,
+                    "cumulative_outcomes_root": None,
+                    "_proofs_by_key": {},
+                }
+
+            # Verify hash-chain continuity + header state_hash alignment from block 1..queried_height
+            expected_parent_cov = GENESIS_PARENT_COVERAGE_ROOT
+            expected_hashes: List[str] = []
+            for blk in canon_upto:
+                bh = str(blk["block_hash"])
+                bn = int(blk["header"]["block_number"])
+                hdr = blk.get("header") or {}
+                hdr_prev = str(hdr.get("previous_hash") or "")
+                hdr_state = str(hdr.get("state_hash") or "")
+                a = anchors_by_hash[bh]
+                (
+                    _a_bh, a_bn, a_parent, a_state, a_rules_sha, a_clause_root,
+                    _a_prop, a_parent_cov, a_blk_root, a_blk_cnt,
+                    a_cum_root, a_total_cnt, a_cov_root,
+                ) = a
+                if int(a_bn) != bn or str(a_parent) != hdr_prev:
+                    return {
+                        "status": "authoritative_mismatch",
+                        "anchor_verified": False,
+                        "reason": f"parent_or_height_mismatch_at_{bn}",
+                        "block_hash": target_bh,
+                        "block_number": target_bn,
+                        "missing_blocks": [],
+                        "coverage_root": None,
+                        "cumulative_outcomes_root": None,
+                        "_proofs_by_key": {},
+                    }
+                if hdr_state not in ("", "0" * 64) and str(a_state) and str(a_state) != hdr_state:
+                    return {
+                        "status": "authoritative_mismatch",
+                        "anchor_verified": False,
+                        "reason": f"state_hash_mismatch_at_{bn}",
+                        "block_hash": target_bh,
+                        "block_number": target_bn,
+                        "missing_blocks": [],
+                        "coverage_root": None,
+                        "cumulative_outcomes_root": None,
+                        "_proofs_by_key": {},
+                    }
+                if str(a_parent_cov) != expected_parent_cov:
+                    return {
+                        "status": "authoritative_mismatch",
+                        "anchor_verified": False,
+                        "reason": f"coverage_chain_break_at_{bn}",
+                        "block_hash": target_bh,
+                        "block_number": target_bn,
+                        "missing_blocks": [],
+                        "coverage_root": None,
+                        "cumulative_outcomes_root": None,
+                        "_proofs_by_key": {},
+                    }
+                recomputed = compute_coverage_root(
+                    parent_coverage_root=str(a_parent_cov),
+                    block_hash=bh,
+                    block_number=bn,
+                    state_hash=str(a_state),
+                    canonical_rules_sha256=str(a_rules_sha),
+                    clause_registry_root=str(a_clause_root),
+                    block_outcomes_merkle_root=str(a_blk_root),
+                    block_outcome_count=int(a_blk_cnt),
+                    cumulative_outcomes_root=str(a_cum_root),
+                    total_outcome_count=int(a_total_cnt),
+                )
+                if recomputed != str(a_cov_root):
+                    return {
+                        "status": "authoritative_mismatch",
+                        "anchor_verified": False,
+                        "reason": f"coverage_root_tampered_at_{bn}",
+                        "block_hash": target_bh,
+                        "block_number": target_bn,
+                        "missing_blocks": [],
+                        "coverage_root": None,
+                        "cumulative_outcomes_root": None,
+                        "_proofs_by_key": {},
+                    }
+                expected_parent_cov = str(a_cov_root)
+                if int(a_blk_cnt) > 0:
+                    expected_hashes.append(bh)
+
+            # Recompute ONE shared O(N) Merkle tree over all canonical outcome rows in 1..queried_height
+            if expected_hashes:
+                placeholders = ",".join("?" for _ in expected_hashes)
+                out_rows = conn.execute(
+                    f"""
+                    SELECT tx_hash, block_hash, block_number, tx_index, sender_pubkey,
+                           tx_type, rule_text, apply_outcome, rule_outcome, reject_reason,
+                           proposer_pubkey, foreign_builder, leaf_digest
+                    FROM rule_view_outcomes_v1
+                    WHERE block_hash IN ({placeholders})
+                    ORDER BY block_number ASC, tx_index ASC, tx_hash ASC
+                    """,
+                    tuple(expected_hashes),
+                ).fetchall()
+            else:
+                out_rows = []
+
+            leaves: List[str] = []
+            row_metas: List[Tuple[str, str, Dict[str, Any], str]] = []
+            for r in out_rows:
+                rec = {
+                    "tx_hash": r[0],
+                    "block_hash": r[1],
+                    "block_number": int(r[2]),
+                    "tx_index": int(r[3]),
+                    "sender_pubkey": r[4],
+                    "tx_type": r[5],
+                    "rule_text": r[6],
+                    "apply_outcome": r[7],
+                    "rule_outcome": r[8],
+                    "reject_reason": r[9],
+                    "proposer_pubkey": r[10],
+                    "foreign_builder": bool(r[11]) if r[11] is not None else None,
+                }
+                prov = canonical_outcome_provenance(rec)
+                recomputed_leaf = compute_outcome_leaf_digest(prov)
+                if r[12] and str(r[12]) != recomputed_leaf:
+                    return {
+                        "status": "authoritative_mismatch",
+                        "anchor_verified": False,
+                        "reason": f"outcome_row_tampered:{r[0][:12]}",
+                        "block_hash": target_bh,
+                        "block_number": target_bn,
+                        "missing_blocks": [],
+                        "coverage_root": None,
+                        "cumulative_outcomes_root": None,
+                        "_proofs_by_key": {},
+                    }
+                leaves.append(recomputed_leaf)
+                row_metas.append((str(r[0]).lower(), str(r[1]), prov, recomputed_leaf))
+
+            rebuilt_cum_root, levels = build_merkle_tree(leaves)
+            tip_a = anchors_by_hash[target_bh]
+            if rebuilt_cum_root != str(tip_a[10]) or len(leaves) != int(tip_a[11]):
+                return {
+                    "status": "authoritative_mismatch",
+                    "anchor_verified": False,
+                    "reason": "cumulative_outcomes_root_mismatch",
+                    "block_hash": target_bh,
+                    "block_number": target_bn,
+                    "missing_blocks": [],
+                    "coverage_root": None,
+                    "cumulative_outcomes_root": None,
+                    "_proofs_by_key": {},
+                }
+
+            proofs_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            total_n = len(leaves)
+            for idx, (tx_h, bh, prov, leaf_hex) in enumerate(row_metas):
+                proofs_by_key[(tx_h, bh)] = {
+                    "provenance": prov,
+                    "provenance_leaf_digest": leaf_hex,
+                    "proposer_pubkey": prov["proposer_pubkey"],
+                    "foreign_builder": prov["foreign_builder"],
+                    "inclusion_proof": {
+                        "leaf_index": idx,
+                        "leaf_count": total_n,
+                        "siblings": merkle_proof_from_levels(levels, idx),
+                        "root": rebuilt_cum_root,
+                    },
+                }
+
+            return {
+                "status": "complete",
+                "anchor_verified": True,
+                "block_hash": target_bh,
+                "block_number": target_bn,
+                "state_hash": str(tip_a[3]),
+                "parent_coverage_root": str(tip_a[7]),
+                "canonical_rules_sha256": str(tip_a[4]),
+                "clause_registry_root": str(tip_a[5]),
+                "block_outcomes_merkle_root": str(tip_a[8]),
+                "block_outcome_count": int(tip_a[9]),
+                "cumulative_outcomes_root": str(tip_a[10]),
+                "total_outcome_count": int(tip_a[11]),
+                "coverage_root": str(tip_a[12]),
+                "missing_blocks": [],
+                "canonical_outcome_leaves": list(leaves) if include_leaf_list else None,
+                "_proofs_by_key": proofs_by_key,
+            }
 
     def commit_recovered_blocks(
         self,
@@ -692,6 +1487,9 @@ class RuleViewStore:
                 self._set_meta(conn, "synced_block_hash", head_hash)
                 self._set_meta(conn, "dirty_from_height", "")
                 self._set_meta(conn, "recovering", "0")
+                # Purge any pre-recovery cached classifications that may have been
+                # built while sidecar outcomes were incomplete!
+                conn.execute("DELETE FROM rule_view_classifications_v1")
                 cur_min = self._meta_int_locked(conn, "min_clause_height")
                 if cur_min is None or cur_min > 0:
                     self._set_meta(conn, "min_clause_height", 0)
@@ -707,7 +1505,8 @@ class RuleViewStore:
                 """
                 SELECT tx_hash, block_hash, block_number, tx_index, sender_pubkey,
                        tx_type, rule_text, apply_outcome, rule_outcome, reject_reason,
-                       journal_seq, receipt_logs_json
+                       journal_seq, receipt_logs_json, proposer_pubkey, foreign_builder,
+                       leaf_digest
                 FROM rule_view_outcomes_v1
                 WHERE tx_hash = ? AND block_hash = ?
                 LIMIT 1
@@ -729,6 +1528,9 @@ class RuleViewStore:
                 "reject_reason": row[9],
                 "journal_seq": row[10],
                 "receipt_logs": json.loads(row[11] or "[]"),
+                "proposer_pubkey": row[12],
+                "foreign_builder": bool(row[13]) if row[13] is not None else None,
+                "provenance_leaf_digest": row[14],
             }
 
     def list_canonical_outcomes(
@@ -747,7 +1549,8 @@ class RuleViewStore:
                     """
                     SELECT tx_hash, block_hash, block_number, tx_index, sender_pubkey,
                            tx_type, rule_text, apply_outcome, rule_outcome, reject_reason,
-                           journal_seq, receipt_logs_json
+                           journal_seq, receipt_logs_json, proposer_pubkey, foreign_builder,
+                           leaf_digest
                     FROM rule_view_outcomes_v1
                     WHERE block_number <= ?
                     ORDER BY block_number ASC, tx_index ASC
@@ -759,7 +1562,8 @@ class RuleViewStore:
                     """
                     SELECT tx_hash, block_hash, block_number, tx_index, sender_pubkey,
                            tx_type, rule_text, apply_outcome, rule_outcome, reject_reason,
-                           journal_seq, receipt_logs_json
+                           journal_seq, receipt_logs_json, proposer_pubkey, foreign_builder,
+                           leaf_digest
                     FROM rule_view_outcomes_v1
                     ORDER BY block_number ASC, tx_index ASC
                     """
@@ -782,6 +1586,9 @@ class RuleViewStore:
                         "reject_reason": row[9],
                         "journal_seq": row[10],
                         "receipt_logs": json.loads(row[11] or "[]"),
+                        "proposer_pubkey": row[12],
+                        "foreign_builder": bool(row[13]) if row[13] is not None else None,
+                        "provenance_leaf_digest": row[14],
                     }
                 )
             return out

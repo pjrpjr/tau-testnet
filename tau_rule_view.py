@@ -149,6 +149,9 @@ def extract_block_observation(
     parent_clauses: Any,
     next_clauses: Any,
     newly_active: Sequence[Any] = (),
+    state_hash: str = "",
+    canonical_rules_sha256: str = "",
+    proposer_pubkey: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Pure, post-verdict, post-state-hash observer extraction.
 
@@ -159,6 +162,11 @@ def extract_block_observation(
         tx_rows: List[Dict[str, Any]] = []
         txs = getattr(block, "transactions", None) or []
         tx_ids = getattr(block, "tx_ids", None) or []
+        hdr = getattr(block, "header", None)
+        block_proposer = (
+            str(proposer_pubkey or getattr(hdr, "proposer_pubkey", "") or "").strip().lower()
+        ) or None
+        block_state_hash = str(state_hash or getattr(hdr, "state_hash", "") or "")
         for idx, tx in enumerate(txs):
             # When `createblock` simulates a candidate block, it injects the
             # canonical mempool `tx_hash` as `tx["tx_id"]` before recomputing
@@ -235,6 +243,10 @@ def extract_block_observation(
                     "reject_reason": reject_reason,
                     "journal_seq": None,
                     "receipt_logs": logs[:32],
+                    "proposer_pubkey": block_proposer,
+                    "foreign_builder": bool(
+                        block_proposer and sender and block_proposer != sender
+                    ),
                 }
             )
 
@@ -302,6 +314,9 @@ def extract_block_observation(
             "clause_deltas": clause_deltas,
             "prev_clause_root": prev_root,
             "post_clause_root": post_root,
+            "state_hash": block_state_hash,
+            "canonical_rules_sha256": str(canonical_rules_sha256 or ""),
+            "proposer_pubkey": block_proposer,
             "governance_activated": bool(newly_active),
             "activated_update_ids": [
                 getattr(u, "update_id_hex", str(u)) for u in (newly_active or ())
@@ -1421,11 +1436,13 @@ class RuleViewService:
                     block_number=int(block.header.block_number),
                     parent_hash=str(block.header.previous_hash),
                     observation=obs,
+                    is_rebuild=is_rebuild,
                 )
             else:
                 lm = meta.get("lifecycle_manager")
                 clauses = getattr(getattr(lm, "rule_offers", None), "accepted_clauses", None)
                 root_hex = clauses.root().hex() if hasattr(clauses, "root") else ""
+                tau_bytes = getattr(next_snapshot, "tau_bytes", b"") or b""
                 ok = self.store.record_block_observation(
                     block_hash=block.block_hash,
                     block_number=int(block.header.block_number),
@@ -1435,7 +1452,14 @@ class RuleViewService:
                         "clause_deltas": [],
                         "prev_clause_root": root_hex,
                         "post_clause_root": root_hex,
+                        "state_hash": str(getattr(next_snapshot, "state_hash", "") or ""),
+                        "canonical_rules_sha256": hashlib.sha256(tau_bytes).hexdigest(),
+                        "proposer_pubkey": (
+                            getattr(block.header, "proposer_pubkey", "") or ""
+                        ).strip().lower()
+                        or None,
                     },
+                    is_rebuild=is_rebuild,
                 )
 
             if not is_rebuild and schedule_async_classify:
@@ -1490,6 +1514,18 @@ class RuleViewService:
                 self._tip_cond.notify_all()
             if canonical_hashes is not None:
                 self.store.invalidate_non_canonical_cache(canonical_hashes)
+                hashes_list = list(canonical_hashes)
+                try:
+                    import db as _db_mod
+                    g_hash = _db_mod.get_genesis_hash()
+                except Exception:
+                    g_hash = None
+                if hashes_list and g_hash and hashes_list[0] == g_hash:
+                    meta_pairs = [(idx, bh) for idx, bh in enumerate(hashes_list)]
+                else:
+                    # `db.get_chain_path(head, genesis_hash)` returns heights [1..head].
+                    meta_pairs = [(idx, bh) for idx, bh in enumerate(hashes_list, start=1)]
+                self.store.reconcile_canonical_watermark(meta_pairs)
             return {
                 "replaced_canonical_pid": old_canon_pid,
                 "replaced_check_pid": old_check_pid,
@@ -1869,6 +1905,12 @@ class RuleViewService:
                             "clause_deltas": [],
                             "prev_clause_root": r_hex,
                             "post_clause_root": r_hex,
+                            "state_hash": str(next_snap.state_hash or ""),
+                            "canonical_rules_sha256": hashlib.sha256(next_snap.tau_bytes).hexdigest(),
+                            "proposer_pubkey": (
+                                getattr(blk.header, "proposer_pubkey", "") or ""
+                            ).strip().lower()
+                            or None,
                         }
                     recovered_blocks.append(
                         {
@@ -1902,6 +1944,12 @@ class RuleViewService:
                     self._mem_cache.clear()
                     self._frozen_tip_snapshot = None
 
+                cov_check = self.store.build_verified_coverage_bundle(
+                    canonical_blocks=canonical_blocks,
+                    queried_height=head_num,
+                    include_leaf_list=False,
+                )
+
                 return {
                     "ok": True,
                     "recovered": True,
@@ -1909,6 +1957,8 @@ class RuleViewService:
                     "recovered_block_count": len(recovered_blocks),
                     "synced_height": head_num,
                     "verified_tip_clause_root": recovered_tip_root,
+                    "verified_tip_coverage_root": cov_check.get("coverage_root"),
+                    "verified_tip_cumulative_outcomes_root": cov_check.get("cumulative_outcomes_root"),
                     "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
                 }
             except (Exception, WorkerLost) as exc:
@@ -1951,24 +2001,45 @@ class RuleViewService:
         started = time.monotonic()
         self._bg_classify_enabled = True
 
-        # 1. If a chain rebuild is in progress, return the frozen last-committed
-        # snapshot immediately (never mix half-rebuilt SQLite rows with prior head).
+        # 1. If a chain rebuild / reorg restore is in progress, return the frozen
+        # last-committed snapshot ONLY when its head matches `committed_view().head_hash`.
+        # Otherwise fail closed with `shared_units: None` (NEVER an empty list `[]`!).
         rebuilding = int(getattr(chain_state_mod, "_rebuild_depth", 0) or 0) > 0
         if rebuilding:
+            committed_head = None
+            try:
+                cview_rb = (
+                    chain_state_mod.committed_view()
+                    if hasattr(chain_state_mod, "committed_view")
+                    else None
+                )
+                committed_head = getattr(cview_rb, "head_hash", None)
+            except Exception:
+                committed_head = None
             with self._lock:
                 if self._frozen_tip_snapshot is not None:
-                    snap = json.loads(json.dumps(self._frozen_tip_snapshot))
-                    snap["chain"]["rebuilding"] = True
-                    return self._filter_response(
-                        snap, account=account, include_spec=include_spec, limit=limit, offset=offset
-                    )
+                    frozen_head = (self._frozen_tip_snapshot.get("chain") or {}).get("head_hash")
+                    if committed_head is None or frozen_head == committed_head:
+                        snap = json.loads(json.dumps(self._frozen_tip_snapshot))
+                        snap["chain"]["rebuilding"] = True
+                        return self._filter_response(
+                            snap, account=account, include_spec=include_spec, limit=limit, offset=offset
+                        )
             return {
                 "complete": False,
                 "outcomes_status": "rebuilding",
+                "coverage": {
+                    "status": "unavailable",
+                    "reason": "rebuild_in_progress",
+                    "anchor_verified": False,
+                    "coverage_root": None,
+                    "cumulative_outcomes_root": None,
+                    "missing_blocks": [],
+                },
                 "chain": {
-                    "head_hash": None,
+                    "head_hash": committed_head,
                     "head_number": -1,
-                    "queried_block_hash": None,
+                    "queried_block_hash": committed_head,
                     "queried_block_number": -1,
                     "journal_head": None,
                     "journal_sequence": 0,
@@ -1982,10 +2053,10 @@ class RuleViewService:
                 "account_clauses": None,
                 "consensus_rules": None,
                 "shared_spec": None,
-                "shared_units": [],
+                "shared_units": None,
                 "rejected_at_apply": None,
                 "failed_node_local": [],
-                "pagination": {"limit": limit, "offset": offset, "next_offset": None, "total_units": 0},
+                "pagination": {"limit": limit, "offset": offset, "next_offset": None, "total_units": None},
                 "limits": [
                     "disjunction_internal_precedence_not_in_text",
                     "unmined_rejections_are_node_local",
@@ -2099,13 +2170,90 @@ class RuleViewService:
             ]
             outcomes_status = "complete"
 
+        # 4b. Apply-time anchored coverage root + shared-tree Merkle inclusion proofs!
+        cov_bundle = self.store.build_verified_coverage_bundle(
+            canonical_blocks=canonical_blocks,
+            queried_height=queried_num,
+            include_leaf_list=(account is None and offset == 0),
+        )
+        proofs_by_key = cov_bundle.pop("_proofs_by_key", {})
+        if outcomes_incomplete:
+            coverage_public: Dict[str, Any] = {
+                "status": "incomplete",
+                "reason": "sidecar_catching_up",
+                "anchor_verified": False,
+                "block_hash": queried_hash,
+                "block_number": queried_num,
+                "missing_height_range": missing_range,
+                "missing_blocks": cov_bundle.get("missing_blocks") or [],
+                "coverage_root": None,
+                "cumulative_outcomes_root": None,
+            }
+            proofs_by_key = {}
+        else:
+            coverage_public = cov_bundle
+
+        # Fail closed completely if apply-time coverage anchor detects tamper/mismatch!
+        if coverage_public.get("status") == "authoritative_mismatch":
+            return {
+                "complete": False,
+                "outcomes_status": "authoritative_mismatch",
+                "sidecar_synced_height": sync_status["synced_height"],
+                "canonical_head_height": head_num,
+                "missing_height_range": missing_range,
+                "coverage": coverage_public,
+                "chain": {
+                    "head_hash": head_hash,
+                    "head_number": head_num,
+                    "queried_block_hash": queried_hash,
+                    "queried_block_number": queried_num,
+                    "journal_head": target_journal_head,
+                    "journal_sequence": sliced_entries[-1].seq if sliced_entries else 0,
+                    "reset_epoch": sum(1 for e in sliced_entries if e.kind == tau_journal.RESET),
+                    "rebuilding": False,
+                    "spec_status": "unavailable",
+                    "reason": coverage_public.get("reason") or "authoritative_mismatch",
+                    "classification_state": "unavailable",
+                    "complete": False,
+                    "outcomes_status": "authoritative_mismatch",
+                    "view_sync": sync_status,
+                },
+                "account": account,
+                "account_clauses": None,
+                "consensus_rules": None,
+                "shared_spec": None,
+                "shared_units": None,
+                "rejected_at_apply": None,
+                "failed_node_local": [],
+                "pagination": {"limit": limit, "offset": offset, "next_offset": None, "total_units": None},
+                "limits": [
+                    "disjunction_internal_precedence_not_in_text",
+                    "unmined_rejections_are_node_local",
+                ],
+            }
+
         view_complete = (
             not outcomes_incomplete
             and formatted_clauses.get("clauses_status") not in ("sidecar_catching_up", "integrity_mismatch")
+            and coverage_public.get("status") != "authoritative_mismatch"
         )
 
         # Node-local dropped / budget-capped rules (strictly separate from canonical!)
         failed_node_local = _load_node_local_rule_failures(db_mod, account=account)
+
+        def _attach_row_proofs(rows: Optional[List[Dict[str, Any]]]) -> None:
+            if not rows or not proofs_by_key:
+                return
+            for row in rows:
+                tx_h = str(row.get("tx_hash") or "").lower()
+                bh = str(row.get("block_hash") or "")
+                pmeta = proofs_by_key.get((tx_h, bh))
+                if pmeta is not None:
+                    row["proposer_pubkey"] = pmeta["proposer_pubkey"]
+                    row["foreign_builder"] = pmeta["foreign_builder"]
+                    row["provenance"] = pmeta["provenance"]
+                    row["provenance_leaf_digest"] = pmeta["provenance_leaf_digest"]
+                    row["inclusion_proof"] = pmeta["inclusion_proof"]
 
         def _attach_sync_and_completeness(envelope: Dict[str, Any]) -> Dict[str, Any]:
             envelope["complete"] = bool(
@@ -2116,14 +2264,24 @@ class RuleViewService:
             envelope["sidecar_synced_height"] = sync_status["synced_height"]
             envelope["canonical_head_height"] = head_num
             envelope["missing_height_range"] = missing_range
+            envelope["coverage"] = json.loads(json.dumps(coverage_public))
             envelope["chain"]["view_sync"] = sync_status
             envelope["chain"]["complete"] = envelope["complete"]
             envelope["chain"]["outcomes_status"] = outcomes_status
             envelope["chain"]["sidecar_synced_height"] = sync_status["synced_height"]
             envelope["chain"]["canonical_head_height"] = head_num
             envelope["chain"]["missing_height_range"] = missing_range
+            envelope["chain"]["coverage_root"] = coverage_public.get("coverage_root")
+            envelope["chain"]["coverage_status"] = coverage_public.get("status")
             envelope["account_clauses"] = formatted_clauses
-            envelope["rejected_at_apply"] = rejected_at_apply_rows
+            rej_copy = (
+                json.loads(json.dumps(rejected_at_apply_rows))
+                if rejected_at_apply_rows is not None
+                else None
+            )
+            _attach_row_proofs(rej_copy)
+            envelope["rejected_at_apply"] = rej_copy
+            _attach_row_proofs(envelope.get("shared_units"))
             envelope["failed_node_local"] = failed_node_local
             return envelope
 
@@ -2266,7 +2424,11 @@ class RuleViewService:
                 projected=projected,
                 also_check_unprojected=also_check_unprojected,
             )
-            return _attach_sync_and_completeness(res)
+            res = _attach_sync_and_completeness(res)
+            if queried_hash == head_hash and view_complete and (res.get("chain") or {}).get("classification_state") == "complete":
+                with self._lock:
+                    self._frozen_tip_snapshot = json.loads(json.dumps(res))
+            return res
 
         if deadline_s is None:
             full_resp = _do_compute()
@@ -2425,10 +2587,10 @@ class RuleViewService:
                     "text": consensus_rules_text,
                 },
                 "shared_spec": None,
-                "shared_units": [],
+                "shared_units": None,
                 "rejected_at_apply": rejected_at_apply_rows,
                 "failed_node_local": failed_node_local,
-                "pagination": {"limit": 50, "offset": 0, "next_offset": None, "total_units": 0},
+                "pagination": {"limit": 50, "offset": 0, "next_offset": None, "total_units": None},
                 "limits": [
                     "disjunction_internal_precedence_not_in_text",
                     "unmined_rejections_are_node_local",
@@ -2444,6 +2606,7 @@ class RuleViewService:
             consensus_rules_text=consensus_rules_text,
             block_rule_txs=block_rule_txs,
             reset_epoch=reset_epoch,
+            sidecar_outcomes=sidecar_outcomes,
         )
 
         cls_res = classify_shared_units(
@@ -2545,24 +2708,25 @@ class RuleViewService:
             + (["analysis_cap_exceeded"] if cls_res.get("ablation_capped") else []),
         }
 
-        with self._lock:
-            self._mem_cache[cache_key] = full_resp
-            if queried_hash == head_hash:
-                self._frozen_tip_snapshot = json.loads(json.dumps(full_resp))
-                self._last_classified_height = queried_num
-                self._last_classified_hash = queried_hash
+        # Only persist/cache classifications computed with complete canonical sidecar outcomes!
+        if rejected_at_apply_rows is not None:
+            with self._lock:
+                self._mem_cache[cache_key] = full_resp
+                if queried_hash == head_hash:
+                    self._last_classified_height = queried_num
+                    self._last_classified_hash = queried_hash
 
-        if queried_hash is not None:
-            self.store.put_cached_classification(
-                cache_key=cache_key,
-                block_hash=queried_hash,
-                block_number=queried_num,
-                journal_head=target_journal_head,
-                reset_epoch=reset_epoch,
-                spec_sha256=spec_sha256,
-                running_spec=running_spec,
-                payload=full_resp,
-            )
+            if queried_hash is not None:
+                self.store.put_cached_classification(
+                    cache_key=cache_key,
+                    block_hash=queried_hash,
+                    block_number=queried_num,
+                    journal_head=target_journal_head,
+                    reset_epoch=reset_epoch,
+                    spec_sha256=spec_sha256,
+                    running_spec=running_spec,
+                    payload=full_resp,
+                )
 
         return full_resp
 
@@ -2579,19 +2743,32 @@ class RuleViewService:
         acc_low = account.lower() if account else None
         resp["account"] = acc_low
 
-        units = resp.get("shared_units") or []
-        if acc_low:
-            units = [u for u in units if (u.get("owner") or "").lower() == acc_low]
-        total = len(units)
-        page = units[offset : offset + limit]
-        next_offset = offset + limit if (offset + limit) < total else None
-        resp["shared_units"] = page
-        resp["pagination"] = {
-            "limit": limit,
-            "offset": offset,
-            "next_offset": next_offset,
-            "total_units": total,
-        }
+        units_raw = resp.get("shared_units")
+        if units_raw is None:
+            resp["shared_units"] = None
+            resp["pagination"] = {
+                "limit": limit,
+                "offset": offset,
+                "next_offset": None,
+                "total_units": None,
+            }
+        else:
+            units = list(units_raw)
+            if acc_low:
+                units = [u for u in units if (u.get("owner") or "").lower() == acc_low]
+            total = len(units)
+            page = units[offset : offset + limit]
+            next_offset = offset + limit if (offset + limit) < total else None
+            resp["shared_units"] = page
+            resp["pagination"] = {
+                "limit": limit,
+                "offset": offset,
+                "next_offset": next_offset,
+                "total_units": total,
+            }
+            if isinstance(resp.get("coverage"), dict):
+                if acc_low is not None or offset > 0 or next_offset is not None:
+                    resp["coverage"].pop("canonical_outcome_leaves", None)
 
         if acc_low:
             if resp.get("rejected_at_apply") is not None:
@@ -2679,20 +2856,56 @@ def _extract_shared_unit_history(
     consensus_rules_text: str,
     block_rule_txs: Sequence[Dict[str, Any]],
     reset_epoch: int,
+    sidecar_outcomes: Sequence[Dict[str, Any]] = (),
 ) -> Tuple[List[Tuple[str, bool]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Separate base units (consensus + builtins) from user shared units across
     any governance `RESET`, preserving immutable sender ownership, `collapsed_by_reset`,
-    `collapsed_into`, and `restored_by_reset`."""
-    builtin_keys = {_normalize_rule_key(b) for b in builtins}
-    cons_keys = {_normalize_rule_key(consensus_rules_text)} if consensus_rules_text.strip() else set()
+    `collapsed_into`, and `restored_by_reset`.
+
+    Excludes `rejected_at_apply` and routed `o5` (`clause_registered`) txs from
+    journal FIFO attribution so a rejected tx with text X at H1 can NEVER steal
+    an accepted revision of text X at H2!
+    """
+    def _strip_dot_norm(text: str) -> str:
+        s = _normalize_rule_key(text)
+        return s[:-1].strip() if s.endswith(".") else s
+
+    builtin_keys: Set[str] = set()
+    for b in builtins:
+        builtin_keys.add(_normalize_rule_key(b))
+        builtin_keys.add(_strip_dot_norm(b))
+        try:
+            import tau_native as _tn
+            pre_b = _tn.TauInterface.preprocess_spec_text(b or "")
+            if pre_b:
+                builtin_keys.add(_normalize_rule_key(pre_b))
+                builtin_keys.add(_strip_dot_norm(pre_b))
+        except Exception:
+            pass
+
+    cons_keys: Set[str] = set()
+    if consensus_rules_text.strip():
+        cons_keys.add(_normalize_rule_key(consensus_rules_text))
+        cons_keys.add(_strip_dot_norm(consensus_rules_text))
     # Also recognize any individual line of genesis_consensus.tau / consensus_rules
     for line in (consensus_rules_text or "").splitlines():
         if line.strip():
             cons_keys.add(_normalize_rule_key(line))
+            cons_keys.add(_strip_dot_norm(line))
 
-    # Match journal REVISION entries to canonical block txs in FIFO order by rule text.
+    excluded_tx_keys: Set[Tuple[str, str]] = {
+        (str(r.get("tx_hash") or "").lower(), str(r.get("block_hash") or ""))
+        for r in (sidecar_outcomes or ())
+        if r.get("apply_outcome") == "rejected_at_apply"
+        or r.get("rule_outcome") == "clause_registered"
+    }
+
+    # Match journal REVISION entries to canonical ACCEPTED shared block txs in FIFO order.
     tx_queues: Dict[str, List[Dict[str, Any]]] = {}
     for tx in block_rule_txs:
+        tx_key = (str(tx.get("tx_hash") or "").lower(), str(tx.get("block_hash") or ""))
+        if tx_key in excluded_tx_keys:
+            continue
         tx_queues.setdefault(tx["norm_key"], []).append(tx)
 
     # Walk all entries from 0 to track every user unit across reset epochs!
@@ -2763,15 +2976,17 @@ def _extract_shared_unit_history(
     surviving_origins: Dict[str, Dict[str, Any]] = {}
     for u_text, persist in reset_entry.units:
         norm = _normalize_rule_key(u_text)
-        if not persist or norm in builtin_keys or norm in cons_keys:
-            base_units.append((u_text, bool(persist)))
-            continue
-        # Match surviving slot to FIRST-SEEN canonical pre-reset submission!
+        norm_nd = _strip_dot_norm(u_text)
+        # Check FIRST whether this restored unit matches a pre-reset user submission:
+        # `chain_state.restore_plan_for()` emits ALL restored `application_rules` with
+        # `persist=False` (already persisted on disk), so `not persist` MUST NOT
+        # misclassify surviving user rules as base units!
         first_match = None
-        for rec in pre_reset_subs:
-            if rec["norm_key"] == norm:
-                first_match = rec
-                break
+        if norm not in builtin_keys and norm_nd not in builtin_keys and norm not in cons_keys and norm_nd not in cons_keys:
+            for rec in pre_reset_subs:
+                if rec["norm_key"] == norm or _strip_dot_norm(rec["rule_text"]) == norm_nd:
+                    first_match = rec
+                    break
         if first_match is not None:
             surv = dict(first_match)
             surv["active_in_reset_epoch"] = reset_epoch
@@ -2786,26 +3001,38 @@ def _extract_shared_unit_history(
             ):
                 surv["restored_by_reset"] = True
             active_user_units.append(surv)
-            surviving_origins[norm] = surv["pre_reset_origin"]
-        else:
-            active_user_units.append(
-                {
-                    "journal_seq": reset_entry.seq,
-                    "block_number": None,
-                    "block_hash": None,
-                    "tx_hash": None,
-                    "owner": None,
-                    "rule_text": u_text,
-                    "norm_key": norm,
-                    "apply_outcome": "RESET_SURVIVING",
-                    "reset_epoch": reset_epoch,
-                    "active_in_reset_epoch": reset_epoch,
-                    "restored_by_reset": False,
-                    "collapsed_by_reset": False,
-                    "collapsed_into": None,
-                    "pre_reset_origin": None,
-                }
-            )
+            surviving_origins[first_match["norm_key"]] = surv["pre_reset_origin"]
+            continue
+
+        if (
+            not persist
+            or norm in builtin_keys
+            or norm_nd in builtin_keys
+            or norm in cons_keys
+            or norm_nd in cons_keys
+            or ("i0[t]" in u_text and "o0[t]" in u_text)
+        ):
+            base_units.append((u_text, bool(persist)))
+            continue
+
+        active_user_units.append(
+            {
+                "journal_seq": reset_entry.seq,
+                "block_number": None,
+                "block_hash": None,
+                "tx_hash": None,
+                "owner": None,
+                "rule_text": u_text,
+                "norm_key": norm,
+                "apply_outcome": "RESET_SURVIVING",
+                "reset_epoch": reset_epoch,
+                "active_in_reset_epoch": reset_epoch,
+                "restored_by_reset": False,
+                "collapsed_by_reset": False,
+                "collapsed_into": None,
+                "pre_reset_origin": None,
+            }
+        )
 
     # Mark duplicate / collapsed pre-reset submissions (preserving immutable owner!)
     surviving_seqs = {u["journal_seq"] for u in active_user_units}

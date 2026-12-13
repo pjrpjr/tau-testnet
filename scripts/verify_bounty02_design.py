@@ -70,7 +70,13 @@ def _discover_native_dir() -> Optional[str]:
     try:
         import tau as _tau_mod
         if getattr(_tau_mod, "__file__", None):
-            return os.path.dirname(os.path.abspath(_tau_mod.__file__))
+            tfile = os.path.abspath(_tau_mod.__file__)
+            tdir = os.path.dirname(tfile)
+            # If `tau` is an installed package (`site-packages/tau/__init__.py`),
+            # return its parent directory (`site-packages`), not `site-packages/tau`!
+            if os.path.basename(tfile) == "__init__.py":
+                return os.path.dirname(tdir)
+            return tdir
     except Exception:
         pass
     return None
